@@ -1,0 +1,33 @@
+const paths = {
+  transcript: <><path d="M4 5h16v12H9l-5 4V5Z" /><path d="M8 9h8M8 13h5" /></>,
+  bookmark: <path d="M6 4h12v17l-6-4-6 4V4Z" />,
+  system: <><path d="M4 12v-1a8 8 0 0 1 16 0v1" /><rect x="3" y="11" width="4" height="8" rx="1.5" /><rect x="17" y="11" width="4" height="8" rx="1.5" /></>,
+  microphone: <><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6" /></>,
+  cpu: <><rect x="5" y="5" width="14" height="14" rx="3" /><rect x="9" y="9" width="6" height="6" rx="1" /><path d="M8 2v3m8-3v3M8 19v3m8-3v3M2 8h3m-3 8h3M19 8h3m-3 8h3" /></>,
+  refresh: <><path d="M20 6v5h-5M4 18v-5h5" /><path d="M6 8a7 7 0 0 1 12-1l2 4M4 13l2 4a7 7 0 0 0 12-1" /></>,
+  settings: <><path d="M3 7h7m5 0h6M3 17h3m5 0h10" /><circle cx="12.5" cy="7" r="2.5" /><circle cx="8.5" cy="17" r="2.5" /></>,
+  keyboard: <><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M6 9h1m2 0h1m2 0h1m2 0h1m2 0h.5M6 12h1m2 0h1m2 0h1m2 0h1m2 0h.5M7 15h10" /></>,
+  chevron: <path d="m6 9 6 6 6-6" />,
+  play: <path fill="currentColor" stroke="none" d="M6.5 4.8c0-1 1-1.5 1.9-.9l11 7.1c.8.5.8 1.5 0 2l-11 7.1c-.9.6-1.9.1-1.9-.9Z" />,
+  stop: <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />,
+} as const;
+
+export function Icon({ name, size = 16 }: { name: keyof typeof paths; size?: number }) {
+  return <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
+}
+
+export function BrandMark() {
+  return <svg className="brand-mark" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+    <rect width="32" height="32" rx="9" fill="#F4BF53" />
+    <path d="M7 22V11l6 6 6-8v14m5-12v9" stroke="#202220" fill="none" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>;
+}
+
+export function EmptyMark() {
+  return <svg className="empty-mark" width="92" height="70" viewBox="0 0 92 70" fill="none" aria-hidden="true">
+    <path d="M6 19v-6h7m66 0h7v6M6 52v6h7m66 0h7v-6" stroke="#D1CCC1" strokeWidth="1.5"/>
+    <path d="M24 18h40a3 3 0 0 1 3 3v28a3 3 0 0 1-3 3H38l-9 7v-7h-5a3 3 0 0 1-3-3V21a3 3 0 0 1 3-3Z" fill="#EADDC3" transform="rotate(-7 44 36)"/>
+    <path d="M29 13h39a3 3 0 0 1 3 3v29a3 3 0 0 1-3 3H46l-10 8v-8h-7a3 3 0 0 1-3-3V16a3 3 0 0 1 3-3Z" fill="#FFFEFB" stroke="#77766D" strokeWidth="1.5"/>
+    <path d="M35 24h26M35 30h19" stroke="#85847B" strokeWidth="2" strokeLinecap="round"/><path d="M35 37h10" stroke="#C08B28" strokeWidth="3" strokeLinecap="round"/>
+  </svg>;
+}

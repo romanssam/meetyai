@@ -4,6 +4,21 @@ MeetyAI runs on your own hardware. It transcribes calls locally and uses your ch
 
 With local agents and sources, all meeting data stays on your machine. If you connect an external provider or service, your requests go directly to it. MeetyAI collects no user data, sends no telemetry, and never routes your traffic through its own servers.
 
+## Desktop window on Windows
+
+Run the desktop app from the repository root with Node.js 22.12 or later, the Rust x64 MSVC toolchain, a Windows SDK (including the resource compiler), and WebView2 installed. Use a developer shell with the compiler and SDK on its search path.
+
+```powershell
+npm ci
+npm run desktop
+```
+
+The command opens the native MeetyAI window. Launching the executable again brings the existing window to the foreground and restores it if minimized. The current session stays open. Select the headphones or speakers used by the call, then choose **Начать**. The microphone starts off. To include it, enable it and choose its input before starting. The local T-one model directory can be set in the window, through `MEETYAI_MODEL_DIR`, or by placing `model.onnx` and `tokens.txt` in a `model` folder next to the executable.
+
+The transcript shows separate live hypotheses for system audio and microphone input. Pauses finish a line. **Ctrl+Alt+F10** opens or closes a manual interval. **Ctrl+Alt+F9** selects the previous 20 or 30 seconds of available audio. Both shortcuts are global during capture. Selected text appears separately. Stop leaves the transcript readable. Starting another session or closing the window clears it. Audio and transcripts stay in memory.
+
+For a standalone build, run `npm run desktop:build`. Open `target/release/meetyai-desktop.exe` with the sherpa-onnx and ONNX Runtime DLLs from the build beside it. The desktop capture continues until stopped. The time limit documented below applies to the CLI.
+
 ## Build
 
 Use a Windows x64 MSVC Rust toolchain, Visual C++ Build Tools and the Windows SDK. From the repository root, run:

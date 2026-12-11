@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-capture-controls"
+description = "List capture devices and start or stop the local transcript session."
+commands.allow = ["devices", "start_session", "stop_session"]

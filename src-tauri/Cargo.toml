@@ -1,0 +1,21 @@
+[package]
+name = "meetyai-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+wav-fixture = ["dep:hound"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2.5.5"
+meetyai = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"] }
+hound = { version = "3.5.1", optional = true }
