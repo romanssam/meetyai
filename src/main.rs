@@ -5,93 +5,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use hound::{SampleFormat, WavReader};
-use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
+use meetyai::speech::{CHUNK, Speech, recognizer};
 
 #[cfg(windows)]
-mod device;
-#[cfg(windows)]
-mod hotkeys;
+use meetyai::{device, hotkeys, normalize, selection};
 #[cfg(windows)]
 mod live;
 #[cfg(windows)]
-mod normalize;
-#[cfg(windows)]
 mod select_live;
-#[cfg(windows)]
-mod selection;
 
 const RATE: i32 = meetyai::SAMPLE_RATE as i32;
-const CHUNK: usize = 1600;
-
-fn model_file(dir: &Path, name: &str) -> Result<String, Box<dyn Error>> {
-    let path = dir.join(name);
-    if !path.is_file() {
-        return Err(format!("Не найден файл модели: {}", path.display()).into());
-    }
-    Ok(path
-        .to_str()
-        .ok_or("Путь к модели не представим в UTF-8")?
-        .to_owned())
-}
-
-fn recognizer(dir: &Path) -> Result<OnlineRecognizer, Box<dyn Error>> {
-    let mut config = OnlineRecognizerConfig::default();
-    config.feat_config.sample_rate = RATE;
-    config.model_config.t_one_ctc.model = Some(model_file(dir, "model.onnx")?);
-    config.model_config.tokens = Some(model_file(dir, "tokens.txt")?);
-    config.model_config.provider = Some("cpu".into());
-    config.model_config.num_threads = 2;
-    config.decoding_method = Some("greedy_search".into());
-    OnlineRecognizer::create(&config).ok_or_else(|| "Не удалось загрузить модель T-one".into())
-}
-
-fn current_text(asr: &OnlineRecognizer, stream: &OnlineStream) -> Result<String, Box<dyn Error>> {
-    while asr.is_ready(stream) {
-        asr.decode(stream);
-    }
-    Ok(asr
-        .get_result(stream)
-        .ok_or("Движок не вернул результат")?
-        .text)
-}
-
-struct Speech<'a> {
-    stream: OnlineStream,
-    asr: &'a OnlineRecognizer,
-    previous: String,
-    sent: u64,
-}
-
-impl<'a> Speech<'a> {
-    fn new(asr: &'a OnlineRecognizer) -> Self {
-        let stream = asr.create_stream();
-        stream.accept_waveform(RATE, &[0.0; 4000]);
-        Self {
-            stream,
-            asr,
-            previous: String::new(),
-            sent: 0,
-        }
-    }
-
-    fn feed(&mut self, samples: &[f32]) -> Result<Option<(u64, &str)>, Box<dyn Error>> {
-        if samples.is_empty() {
-            return Ok(None);
-        }
-        self.stream.accept_waveform(RATE, samples);
-        self.sent += samples.len() as u64;
-        let text = current_text(self.asr, &self.stream)?;
-        let changed = !text.is_empty() && text != self.previous;
-        self.previous = text;
-        Ok(changed.then_some((self.sent, self.previous.as_str())))
-    }
-
-    fn finish(self) -> Result<String, Box<dyn Error>> {
-        self.stream.accept_waveform(RATE, &[0.0; 6400]);
-        self.stream.input_finished();
-        current_text(self.asr, &self.stream)
-    }
-}
 
 fn print_partial(partial: Option<(u64, &str)>, total: Option<u32>) -> io::Result<()> {
     if let Some((sent, text)) = partial {

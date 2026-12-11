@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::time::Duration;
 
-use meetyai::SAMPLE_RATE;
-use meetyai::ring::{AudioRing, ManualSelection, TimedSample};
+use crate::SAMPLE_RATE;
+use crate::ring::{AudioRing, ManualSelection, TimedSample};
 
 use crate::normalize::Normalizer;
 
@@ -98,10 +98,7 @@ impl AudioTimeline {
             let measured = at - last.at;
             let nominal = frame_duration(last.frames, self.rate);
             if position != expected || measured > nominal + Duration::from_millis(2) {
-                self.close_segment(measured.min(nominal))?;
-                self.normalizer = Normalizer::new(self.rate, self.channels)?;
-                self.input_frames = 0;
-                self.output_frames = 0;
+                self.reset_segment(measured.min(nominal))?;
             } else {
                 self.spans.back_mut().unwrap().length = Some(measured);
             }
@@ -157,17 +154,81 @@ impl AudioTimeline {
         }
         Ok(())
     }
+
+    fn reset_segment(&mut self, last_length: Duration) -> SelectionResult<()> {
+        self.close_segment(last_length)?;
+        self.normalizer = Normalizer::new(self.rate, self.channels)?;
+        self.input_frames = 0;
+        self.output_frames = 0;
+        Ok(())
+    }
+
+    fn idle(&mut self, before: Duration) -> SelectionResult<()> {
+        if let Some(last) = self.spans.back() {
+            let nominal = frame_duration(last.frames, self.rate);
+            if before < last.at + nominal {
+                return Ok(());
+            }
+            self.reset_segment(nominal)?;
+        }
+        self.before = self.before.max(before);
+        Ok(())
+    }
 }
 
-pub struct SelectionSession {
+pub enum TimelineStep<'a, C> {
+    Samples(&'a [TimedSample]),
+    Boundary(C, SelectionBoundary<'a>),
+}
+
+pub struct SelectionBoundary<'a> {
+    at: Duration,
+    window: Duration,
+    ring: &'a mut AudioRing,
+}
+
+impl SelectionBoundary<'_> {
+    pub fn lookback(&self) -> Option<ManualSelection> {
+        self.ring
+            .lookback(self.at, self.window)
+            .map(|clip| ManualSelection {
+                meeting_window: clip.meeting_window,
+                sample_indices: clip.sample_indices,
+                samples: clip.samples.cloned().collect(),
+            })
+    }
+
+    fn apply(self, kind: Command) -> Outcome {
+        match kind {
+            Command::Cancel => {
+                self.ring.cancel_manual();
+                Outcome::Cancelled
+            }
+            Command::Manual => {
+                let done = self.ring.manual_key_down(self.at);
+                self.ring.manual_key_up();
+                if self.ring.is_manual_open() {
+                    Outcome::Started
+                } else {
+                    done.map_or(Outcome::Empty, |clip| Outcome::Selected { kind, clip })
+                }
+            }
+            Command::Lookback => self
+                .lookback()
+                .map_or(Outcome::Empty, |clip| Outcome::Selected { kind, clip }),
+        }
+    }
+}
+
+pub struct SelectionSession<C = Command> {
     audio: AudioTimeline,
     ring: AudioRing,
     lookback: Duration,
-    commands: VecDeque<(Duration, Command)>,
+    commands: VecDeque<(Duration, C)>,
     keys_before: Duration,
 }
 
-impl SelectionSession {
+impl<C> SelectionSession<C> {
     pub fn new(
         rate: u32,
         channels: usize,
@@ -192,7 +253,11 @@ impl SelectionSession {
         self.audio.packet(at, position, data)
     }
 
-    pub fn command(&mut self, at: Duration, command: Command) -> SelectionResult<()> {
+    pub fn idle(&mut self, before: Duration) -> SelectionResult<()> {
+        self.audio.idle(before)
+    }
+
+    pub fn command(&mut self, at: Duration, command: C) -> SelectionResult<()> {
         if at < self.keys_before {
             return Err("Команда пришла позже подтверждённой границы клавиатуры".into());
         }
@@ -201,71 +266,86 @@ impl SelectionSession {
         Ok(())
     }
 
-    fn push_before(&mut self, before: Duration) -> SelectionResult<()> {
+    fn push_before(
+        &mut self,
+        before: Duration,
+        visit: &mut impl FnMut(TimelineStep<'_, C>) -> SelectionResult<()>,
+    ) -> SelectionResult<()> {
         let samples = &mut self.audio.timed;
         let count = samples.partition_point(|sample| sample.at < before);
-        self.ring
-            .push_timed(before, &samples.make_contiguous()[..count])?;
+        let block = &samples.make_contiguous()[..count];
+        self.ring.push_timed(before, block)?;
+        if !block.is_empty() {
+            visit(TimelineStep::Samples(block))?;
+        }
         samples.drain(..count);
         Ok(())
     }
 
-    fn apply(&mut self, at: Duration, kind: Command) -> Outcome {
-        match kind {
-            Command::Cancel => {
-                self.ring.cancel_manual();
-                Outcome::Cancelled
-            }
-            Command::Manual => {
-                let done = self.ring.manual_key_down(at);
-                self.ring.manual_key_up();
-                if self.ring.is_manual_open() {
-                    Outcome::Started
-                } else {
-                    done.map_or(Outcome::Empty, |clip| Outcome::Selected { kind, clip })
-                }
-            }
-            Command::Lookback => {
-                self.ring
-                    .lookback(at, self.lookback)
-                    .map_or(Outcome::Empty, |clip| Outcome::Selected {
-                        kind,
-                        clip: ManualSelection {
-                            meeting_window: clip.meeting_window,
-                            sample_indices: clip.sample_indices,
-                            samples: clip.samples.cloned().collect(),
-                        },
-                    })
-            }
-        }
-    }
-
-    pub fn advance(&mut self, keys_before: Duration) -> SelectionResult<Vec<Outcome>> {
+    pub fn advance_events(
+        &mut self,
+        keys_before: Duration,
+        mut visit: impl FnMut(TimelineStep<'_, C>) -> SelectionResult<()>,
+    ) -> SelectionResult<()> {
         if keys_before < self.keys_before {
             return Err("Обратный ход времени клавиатуры".into());
         }
         self.keys_before = keys_before;
-        let mut outcomes = Vec::new();
-        while let Some(&(at, kind)) = self.commands.front() {
+        while let Some(&(at, _)) = self.commands.front() {
             if at >= keys_before || at > self.audio.before {
                 break;
             }
-            self.push_before(at)?;
-            self.commands.pop_front();
-            outcomes.push(self.apply(at, kind));
+            self.push_before(at, &mut visit)?;
+            let (_, command) = self.commands.pop_front().unwrap();
+            visit(TimelineStep::Boundary(
+                command,
+                SelectionBoundary {
+                    at,
+                    window: self.lookback,
+                    ring: &mut self.ring,
+                },
+            ))?;
         }
-        self.push_before(keys_before.min(self.audio.before))?;
-        Ok(outcomes)
+        self.push_before(keys_before.min(self.audio.before), &mut visit)
     }
 
-    pub fn finish(mut self, at: Duration) -> SelectionResult<Vec<Outcome>> {
+    pub fn finish_events(
+        mut self,
+        at: Duration,
+        visit: impl FnMut(TimelineStep<'_, C>) -> SelectionResult<()>,
+    ) -> SelectionResult<()> {
         if let Some(last) = self.audio.spans.back() {
             self.audio
                 .close_segment(frame_duration(last.frames, self.audio.rate))?;
         }
         self.audio.before = at;
         self.commands.retain(|(when, _)| *when < at);
-        self.advance(at.max(self.keys_before))
+        self.advance_events(at.max(self.keys_before), visit)
+    }
+}
+
+impl SelectionSession<Command> {
+    fn collect(
+        outcomes: &mut Vec<Outcome>,
+    ) -> impl FnMut(TimelineStep<'_, Command>) -> SelectionResult<()> {
+        |step| {
+            if let TimelineStep::Boundary(command, boundary) = step {
+                outcomes.push(boundary.apply(command));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn advance(&mut self, before: Duration) -> SelectionResult<Vec<Outcome>> {
+        let mut outcomes = Vec::new();
+        self.advance_events(before, Self::collect(&mut outcomes))?;
+        Ok(outcomes)
+    }
+
+    pub fn finish(self, at: Duration) -> SelectionResult<Vec<Outcome>> {
+        let mut outcomes = Vec::new();
+        self.finish_events(at, Self::collect(&mut outcomes))?;
+        Ok(outcomes)
     }
 }
 

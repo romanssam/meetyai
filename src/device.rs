@@ -3,11 +3,33 @@ use std::ops::Range;
 use std::time::Duration;
 
 use wasapi::{
-    AudioCaptureClient, BufferInfo, Device, DeviceCollection, DeviceEnumerator, DeviceState,
-    Direction, SampleType, StreamMode, WaveFormat,
+    AudioCaptureClient, BufferInfo, Device, DeviceEnumerator, DeviceState, Direction, SampleType,
+    StreamMode, WaveFormat,
 };
 
 type DeviceResult<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    System,
+    Microphone,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Системный звук",
+            Self::Microphone => "Микрофон",
+        }
+    }
+
+    fn direction(self) -> Direction {
+        match self {
+            Self::System => Direction::Render,
+            Self::Microphone => Direction::Capture,
+        }
+    }
+}
 
 pub fn capture_error(error: &(dyn Error + 'static)) -> String {
     if let Some(wasapi::WasapiError::Windows(cause)) = error.downcast_ref::<wasapi::WasapiError>()
@@ -33,37 +55,41 @@ impl Drop for Apartment {
     }
 }
 
-fn active_outputs() -> DeviceResult<DeviceCollection> {
-    Ok(DeviceEnumerator::new()?.get_device_collection(Direction::Render)?)
+pub fn list_outputs() -> DeviceResult<Vec<(String, String)>> {
+    list_devices(Source::System)
 }
 
-pub fn list_outputs() -> DeviceResult<Vec<(String, String)>> {
+pub fn list_devices(source: Source) -> DeviceResult<Vec<(String, String)>> {
     let _apartment = Apartment::enter()?;
-    let outputs = active_outputs()?;
+    let devices = DeviceEnumerator::new()?.get_device_collection(source.direction())?;
     let mut items = Vec::new();
-    for output in &outputs {
-        let output = output?;
-        items.push((output.get_id()?, output.get_friendlyname()?));
+    for device in &devices {
+        let device = device?;
+        items.push((device.get_id()?, device.get_friendlyname()?));
     }
     Ok(items)
 }
 
-fn selected_output(id: &str) -> DeviceResult<Device> {
+fn selected_device(source: Source, id: &str) -> DeviceResult<Device> {
+    let missing = match source {
+        Source::System => "Выбранный выход недоступен",
+        Source::Microphone => "Выбранный микрофон недоступен",
+    };
     let device = DeviceEnumerator::new()?
         .get_device(id)
-        .map_err(|err| format!("Выбранный выход недоступен: {id} ({err})"))?;
-    if device.get_direction() == Direction::Render
+        .map_err(|err| format!("{missing}: {id} ({err})"))?;
+    if device.get_direction() == source.direction()
         && device.get_state()? == DeviceState::Active
         && device.get_id()? == id
     {
         return Ok(device);
     }
-    Err(format!("Выбранный выход недоступен: {id}").into())
+    Err(format!("{missing}: {id}").into())
 }
 
 pub fn output_name(id: &str) -> DeviceResult<String> {
     let _apartment = Apartment::enter()?;
-    Ok(selected_output(id)?.get_friendlyname()?)
+    Ok(selected_device(Source::System, id)?.get_friendlyname()?)
 }
 
 pub fn capture(
@@ -77,7 +103,7 @@ pub fn capture(
         match event {
             CaptureEvent::Ready { rate, channels, .. } => ready(rate, channels),
             CaptureEvent::Packet { samples, .. } => packet(samples)?,
-            CaptureEvent::Tick | CaptureEvent::End { .. } => {}
+            CaptureEvent::Tick | CaptureEvent::Idle { .. } | CaptureEvent::End { .. } => {}
         }
         Ok(())
     })
@@ -90,6 +116,9 @@ pub enum CaptureEvent<'a> {
         at: Duration,
     },
     Tick,
+    Idle {
+        before: Duration,
+    },
     Packet {
         at: Duration,
         position: u64,
@@ -100,7 +129,24 @@ pub enum CaptureEvent<'a> {
     },
 }
 
-pub(super) fn from_100ns(ticks: u64) -> Duration {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CaptureControl {
+    Running,
+    StopAt(Duration),
+    Abort,
+}
+
+impl CaptureControl {
+    fn end(self, deadline: Duration) -> Option<Duration> {
+        match self {
+            Self::Running => Some(deadline),
+            Self::StopAt(cutoff) => Some(deadline.min(cutoff)),
+            Self::Abort => None,
+        }
+    }
+}
+
+pub fn from_100ns(ticks: u64) -> Duration {
     Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32)
 }
 
@@ -108,7 +154,7 @@ fn clock() -> DeviceResult<Duration> {
     crate::hotkeys::now_100ns().map(from_100ns)
 }
 
-fn frame_offset(at: Duration, boundary: Duration, rate: u32, frames: u32) -> u32 {
+pub fn frame_offset(at: Duration, boundary: Duration, rate: u32, frames: u32) -> u32 {
     (boundary.saturating_sub(at).as_nanos() * u128::from(rate))
         .div_ceil(1_000_000_000)
         .min(u128::from(frames)) as u32
@@ -144,32 +190,54 @@ impl PacketOrder {
     }
 }
 
-struct PacketReader {
-    client: AudioCaptureClient,
+fn read_packet(
+    client: &AudioCaptureClient,
+    bytes: &mut [u8],
+) -> DeviceResult<Option<(u32, BufferInfo)>> {
+    if client.get_next_packet_size()? == Some(0) {
+        return Ok(None);
+    }
+    let (frames, info) = client.read_from_device(bytes)?;
+    Ok((frames > 0).then_some((frames, info)))
+}
+
+struct PacketReader<Read> {
+    read: Read,
     bytes: Vec<u8>,
     samples: Vec<f32>,
     order: PacketOrder,
     rate: u32,
     channels: usize,
     window: Range<Duration>,
+    last_data_end: Duration,
 }
 
-impl PacketReader {
+impl<Read> PacketReader<Read>
+where
+    Read: FnMut(&mut [u8]) -> DeviceResult<Option<(u32, BufferInfo)>>,
+{
     fn next(
         &mut self,
+        control: &impl Fn() -> CaptureControl,
         event: &mut impl FnMut(CaptureEvent<'_>) -> DeviceResult<()>,
     ) -> DeviceResult<bool> {
-        if self.client.get_next_packet_size()? == Some(0) {
+        let Some((frames, info)) = (self.read)(&mut self.bytes)? else {
             return Ok(false);
-        }
-        let (frames, info) = self.client.read_from_device(&mut self.bytes)?;
-        if frames == 0 {
+        };
+        let Some(before) = control().end(self.window.end) else {
+            return Ok(false);
+        };
+        if !info.flags.timestamp_error && from_100ns(info.timestamp) >= before {
             return Ok(false);
         }
         let at = self.order.accept(info, frames)?;
         let first = frame_offset(at, self.window.start, self.rate, frames);
-        let end = frame_offset(at, self.window.end, self.rate, frames);
+        let end = frame_offset(at, before, self.rate, frames);
         if first < end {
+            self.last_data_end = at
+                + Duration::from_nanos(
+                    (u64::from(end) * 1_000_000_000).div_ceil(u64::from(self.rate)),
+                );
             let bytes_per_frame = self.channels * 4;
             let bytes =
                 &self.bytes[first as usize * bytes_per_frame..end as usize * bytes_per_frame];
@@ -191,25 +259,70 @@ impl PacketReader {
         }
         Ok(true)
     }
+
+    fn drain(
+        &mut self,
+        control: &impl Fn() -> CaptureControl,
+        event: &mut impl FnMut(CaptureEvent<'_>) -> DeviceResult<()>,
+    ) -> DeviceResult<()> {
+        while control() != CaptureControl::Abort && self.next(control, event)? {}
+
+        Ok(())
+    }
 }
 
 pub fn capture_events(
     id: &str,
     stopped: impl Fn() -> bool,
     duration: Duration,
+    event: impl FnMut(CaptureEvent<'_>) -> DeviceResult<()>,
+) -> DeviceResult<()> {
+    let control = || {
+        if stopped() {
+            CaptureControl::Abort
+        } else {
+            CaptureControl::Running
+        }
+    };
+    run_capture(Source::System, id, control, Some(duration), event)
+}
+
+pub fn capture_source(
+    source: Source,
+    id: &str,
+    control: impl Fn() -> CaptureControl,
+    event: impl FnMut(CaptureEvent<'_>) -> DeviceResult<()>,
+) -> DeviceResult<()> {
+    run_capture(source, id, control, None, event).map_err(|error| {
+        if let Some(wasapi::WasapiError::Windows(cause)) = error.downcast_ref::<wasapi::WasapiError>() {
+            match cause.code().0 as u32 {
+                0x88890004 => return format!("{}: устройство отключено или изменилось. Выберите устройство снова.", source.label()).into(),
+                0x80070005 => return format!("{}: Windows запретила доступ. Проверьте разрешения Windows и повторите запуск.", source.label()).into(),
+                _ => {}
+            }
+        }
+        format!("{}: {error}", source.label()).into()
+    })
+}
+
+fn run_capture(
+    source: Source,
+    id: &str,
+    control: impl Fn() -> CaptureControl,
+    duration: Option<Duration>,
     mut event: impl FnMut(CaptureEvent<'_>) -> DeviceResult<()>,
 ) -> DeviceResult<()> {
-    if stopped() || duration.is_zero() {
+    if control() != CaptureControl::Running || duration == Some(Duration::ZERO) {
         return Ok(());
     }
     let _apartment = Apartment::enter()?;
-    let output = selected_output(id)?;
-    let mut client = output.get_iaudioclient()?;
+    let device = selected_device(source, id)?;
+    let mut client = device.get_iaudioclient()?;
     let mix = client.get_mixformat()?;
     let rate = mix.get_samplespersec();
     let channels = usize::from(mix.get_nchannels());
     if channels == 0 || rate == 0 {
-        return Err("Windows вернула пустой формат выхода".into());
+        return Err("Windows вернула пустой формат устройства".into());
     }
     let native_float = mix.get_subformat()? == SampleType::Float && mix.get_bitspersample() == 32;
     let format = if native_float {
@@ -237,36 +350,58 @@ pub fn capture_events(
         None,
     )?;
     let capture_client = client.get_audiocaptureclient()?;
-    let bytes = vec![0; client.get_buffer_size()? as usize * channels * 4];
-    if stopped() {
+    let buffer_frames = client.get_buffer_size()?;
+    let bytes = vec![0; buffer_frames as usize * channels * 4];
+    let idle_lag = match duration {
+        Some(_) => Duration::ZERO,
+        None => {
+            Duration::from_nanos(
+                (u64::from(buffer_frames) * 1_000_000_000).div_ceil(u64::from(rate)),
+            ) + from_100ns(client.get_stream_latency()?.try_into()?)
+        }
+    };
+    if control() != CaptureControl::Running {
         return Ok(());
     }
     let at = clock()?;
-    let deadline = at
-        .checked_add(duration)
-        .ok_or("Недопустимая длительность захвата")?;
+    let deadline = match duration {
+        Some(limit) => at
+            .checked_add(limit)
+            .ok_or("Недопустимая длительность захвата")?,
+        None => Duration::MAX,
+    };
+    let mut last_idle = at;
     let mut reader = PacketReader {
-        client: capture_client,
+        read: |bytes: &mut [u8]| read_packet(&capture_client, bytes),
         bytes,
         samples: Vec::new(),
         order: PacketOrder::default(),
         rate,
         channels,
         window: at..deadline,
+        last_data_end: at,
     };
     client.start_stream()?;
     let read_result = (|| -> DeviceResult<()> {
         event(CaptureEvent::Ready { rate, channels, at })?;
-        while !stopped() {
+        while control() == CaptureControl::Running {
             let now = clock()?;
             if now >= deadline {
                 break;
             }
             event(CaptureEvent::Tick)?;
-            if stopped() {
+            if control() != CaptureControl::Running {
                 break;
             }
-            if !reader.next(&mut event)? {
+            if !reader.next(&control, &mut event)? {
+                let before = now.saturating_sub(idle_lag);
+                if duration.is_none()
+                    && before.saturating_sub(last_idle.max(reader.last_data_end))
+                        >= Duration::from_millis(50)
+                {
+                    event(CaptureEvent::Idle { before })?;
+                    last_idle = before;
+                }
                 std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_sub(clock()?)));
             }
         }
@@ -275,11 +410,9 @@ pub fn capture_events(
     let stop_result = client.stop_stream();
     read_result?;
     stop_result?;
-    if !stopped() {
-        while !stopped() && reader.next(&mut event)? {}
-        if !stopped() {
-            event(CaptureEvent::End { at: deadline })?;
-        }
+    reader.drain(&control, &mut event)?;
+    if duration.is_some() && control() == CaptureControl::Running {
+        event(CaptureEvent::End { at: deadline })?;
     }
     Ok(())
 }

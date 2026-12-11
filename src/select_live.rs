@@ -11,7 +11,7 @@ use crate::device::{self, CaptureEvent};
 use crate::hotkeys::{self, Hotkeys, Shortcut};
 use crate::live::{OutputError, SessionStop, console_input};
 use crate::selection::{Command, Outcome, SelectionSession};
-use crate::{CHUNK, Speech, recognizer};
+use meetyai::speech::{decode_clip, recognizer};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Job = (Command, ManualSelection);
@@ -21,23 +21,7 @@ fn decode(
     clip: &ManualSelection,
     stopped: impl Fn() -> bool,
 ) -> Result<Option<String>> {
-    if stopped() {
-        return Ok(None);
-    }
-    let mut speech = Speech::new(asr);
-    let mut block = Vec::with_capacity(CHUNK);
-    for slice in clip.samples.chunks(CHUNK) {
-        if stopped() {
-            return Ok(None);
-        }
-        block.clear();
-        block.extend(slice.iter().map(|s| s.value));
-        speech.feed(&block)?;
-    }
-    if stopped() {
-        return Ok(None);
-    }
-    Ok(Some(speech.finish()?))
+    decode_clip(asr, clip.samples.iter().map(|s| s.value), stopped)
 }
 
 fn run_jobs(
