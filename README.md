@@ -13,15 +13,26 @@ cargo build --locked
 cargo test --locked
 ```
 
-To test the 30-second audio history without opening an audio device, run:
+To test the 30-second audio history and manual selection without opening an audio device, run:
 
 ```powershell
 cargo test --locked --lib --test ring
 ```
 
-These tests select the last 20 or 30 seconds of meeting time. Numbered samples
-mark the exact boundaries. A gap between packets advances the meeting clock
-and adds zero samples to the received count.
+The tests feed numbered mono samples at 8 kHz. At 39 seconds, the 30-second
+history contains samples `72000..312000`. A manual selection opened at 2 seconds
+and finished at 39 seconds returns all 296,000 samples in `16000..312000`.
+Both ranges exclude the upper bound. A gap between packets advances meeting
+time without increasing the sample count.
+
+In the Rust library, call `manual_key_down(at)` for each press and
+`manual_key_up()` on release. A held key cannot finish or reopen a selection.
+The second press returns the samples received so far within the marked window.
+An empty window returns no result. `cancel_manual()` discards the open selection
+and keeps the history. `pause()` clears both buffers but keeps the meeting
+counter. `stop()` also resets the counter for a new meeting. The open selection
+uses memory proportional to the number of samples it receives. These commands
+are not yet wired to live capture or Windows hotkeys.
 
 ## Run
 

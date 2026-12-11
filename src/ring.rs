@@ -8,6 +8,7 @@ const HISTORY: Duration = Duration::from_secs(30);
 const CAPACITY: usize = HISTORY.as_secs() as usize * SAMPLE_RATE as usize;
 const SAMPLE_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / SAMPLE_RATE as u64);
 
+#[derive(Clone)]
 pub struct TimedSample {
     pub at: Duration,
     pub value: f32,
@@ -19,12 +20,40 @@ pub struct Selection<'a> {
     pub samples: vec_deque::Iter<'a, TimedSample>,
 }
 
+pub struct ManualSelection {
+    pub meeting_window: Range<Duration>,
+    pub sample_indices: Range<u64>,
+    pub samples: Vec<TimedSample>,
+}
+
+struct OpenSelection {
+    start: Duration,
+    samples: Vec<TimedSample>,
+}
+
+fn sample_duration(count: u64) -> Duration {
+    let rate = u64::from(SAMPLE_RATE);
+    Duration::from_secs(count / rate) + SAMPLE_PERIOD * (count % rate) as u32
+}
+
+fn timed_samples(start: Duration, samples: &[f32]) -> impl Iterator<Item = TimedSample> {
+    samples
+        .iter()
+        .enumerate()
+        .map(move |(index, &value)| TimedSample {
+            at: start + sample_duration(index as u64),
+            value,
+        })
+}
+
 #[derive(Default)]
 pub struct AudioRing {
     samples: VecDeque<TimedSample>,
     active_since: Option<Duration>,
     packet_end: Duration,
     received: u64,
+    manual: Option<OpenSelection>,
+    manual_key_held: bool,
 }
 
 impl AudioRing {
@@ -38,8 +67,51 @@ impl AudioRing {
     }
 
     pub fn pause(&mut self) {
+        self.cancel_manual();
         self.active_since = None;
         self.samples.clear();
+    }
+
+    pub fn stop(&mut self) {
+        *self = Self {
+            manual_key_held: self.manual_key_held,
+            ..Self::default()
+        };
+    }
+
+    pub fn cancel_manual(&mut self) {
+        self.manual = None;
+    }
+
+    pub fn manual_key_up(&mut self) {
+        self.manual_key_held = false;
+    }
+
+    pub fn manual_key_down(&mut self, at: Duration) -> Option<ManualSelection> {
+        if self.manual_key_held {
+            return None;
+        }
+        self.manual_key_held = true;
+        let active_since = self.active_since?;
+        if let Some(mut open) = self.manual.take() {
+            let first = self.received - open.samples.len() as u64;
+            let end = open.samples.partition_point(|sample| sample.at < at);
+            open.samples.truncate(end);
+            return (end > 0).then_some(ManualSelection {
+                meeting_window: open.start..at,
+                sample_indices: first..first + end as u64,
+                samples: open.samples,
+            });
+        }
+        if at < active_since || at < self.packet_end.saturating_sub(HISTORY) {
+            return None;
+        }
+        let first = self.samples.partition_point(|sample| sample.at < at);
+        self.manual = Some(OpenSelection {
+            start: at,
+            samples: self.samples.range(first..).cloned().collect(),
+        });
+        None
     }
 
     pub fn received_samples(&self) -> u64 {
@@ -54,26 +126,25 @@ impl AudioRing {
             return Ok(());
         }
         let count = samples.len() as u64;
-        let rate = u64::from(SAMPLE_RATE);
-        let length = Duration::from_secs(count / rate) + SAMPLE_PERIOD * (count % rate) as u32;
         let end = packet_start
-            .checked_add(length)
+            .checked_add(sample_duration(count))
             .ok_or("Packet time overflow")?;
         let received = self
             .received
             .checked_add(count)
             .ok_or("Sample count overflow")?;
 
+        if let Some(open) = &mut self.manual {
+            open.samples.extend(
+                timed_samples(packet_start, samples).skip_while(|sample| sample.at < open.start),
+            );
+        }
         let cutoff = end.saturating_sub(HISTORY);
         let expired = self.samples.partition_point(|sample| sample.at < cutoff);
         self.samples.drain(..expired);
         let tail = &samples[samples.len().saturating_sub(CAPACITY)..];
         let start = end - SAMPLE_PERIOD * tail.len() as u32;
-        self.samples
-            .extend(tail.iter().enumerate().map(|(index, &value)| TimedSample {
-                at: start + SAMPLE_PERIOD * index as u32,
-                value,
-            }));
+        self.samples.extend(timed_samples(start, tail));
         self.packet_end = end;
         self.received = received;
         Ok(())

@@ -147,3 +147,156 @@ fn rejected_packets_leave_the_previous_audio_and_counter_intact() {
     assert_eq!(ring.received_samples(), 2);
     assert_counter(&ring, sample_time(2), 20, 0, 2);
 }
+
+#[test]
+fn manual_keeps_the_whole_counter_from_two_to_thirty_nine_seconds() {
+    let mut ring = AudioRing::default();
+    let second = Duration::from_secs;
+    ring.resume(Duration::ZERO).unwrap();
+    send_counter(&mut ring, 0, 2 * RATE);
+    assert!(ring.manual_key_down(second(2)).is_none());
+    send_counter(&mut ring, 2 * RATE, 20 * RATE);
+    assert!(ring.manual_key_down(second(20)).is_none());
+    ring.manual_key_up();
+    send_counter(&mut ring, 20 * RATE, 39 * RATE);
+    assert_counter(&ring, second(39), 30, 9 * RATE, 39 * RATE);
+    let selected = ring.manual_key_down(second(39)).unwrap();
+    assert_eq!(selected.meeting_window, second(2)..second(39));
+    assert_eq!(selected.sample_indices, 16_000..312_000);
+    assert_eq!(selected.samples.len(), 296_000);
+    for (i, sample) in (16_000..312_000).zip(selected.samples) {
+        assert_eq!((sample.at, sample.value), (sample_time(i), i as f32));
+    }
+    assert!(ring.manual_key_down(second(39)).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(second(39)).is_none());
+}
+
+#[test]
+fn manual_fast_presses_select_one_sample_and_zero_time_selects_nothing() {
+    let mut ring = AudioRing::default();
+    ring.resume(Duration::ZERO).unwrap();
+    send_counter(&mut ring, 0, 4);
+    let start = sample_time(1) + Duration::from_nanos(1);
+    assert!(ring.manual_key_down(start).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(start).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(start).is_none());
+    ring.manual_key_up();
+    let selected = ring.manual_key_down(sample_time(3)).unwrap();
+    assert_eq!(selected.meeting_window, start..sample_time(3));
+    assert_eq!(selected.sample_indices, 2..3);
+    assert_eq!(selected.samples.len(), 1);
+    assert_eq!(selected.samples[0].value, 2.0);
+}
+
+#[test]
+fn manual_packet_crossing_both_presses_counts_only_received_samples_in_the_window() {
+    let mut ring = AudioRing::default();
+    ring.resume(Duration::ZERO).unwrap();
+    let start = sample_time(2);
+    assert!(ring.manual_key_down(start).is_none());
+    ring.manual_key_up();
+    let packet: Vec<_> = (0..40 * RATE).map(|i| i as f32).collect();
+    ring.push(Duration::ZERO, &packet).unwrap();
+    let selected = ring.manual_key_down(Duration::from_secs(39)).unwrap();
+    assert_eq!(selected.sample_indices, 2..312_000);
+    assert_eq!(selected.samples.len(), 311_998);
+    assert_eq!(selected.samples[0].value, 2.0);
+    assert_eq!(selected.samples.last().unwrap().value, 311_999.0);
+}
+
+#[test]
+fn manual_packet_gap_advances_only_meeting_time_and_zero_values_are_audio() {
+    let mut ring = AudioRing::default();
+    let second = Duration::from_secs;
+    ring.resume(Duration::ZERO).unwrap();
+    send_counter(&mut ring, 0, 2);
+    assert!(ring.manual_key_down(second(1)).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(second(2)).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(second(3)).is_none());
+    ring.manual_key_up();
+    ring.push(second(4), &[0.5]).unwrap();
+    assert!(ring.push(second(4), &[0.75]).is_err());
+    ring.push(second(40), &[0.0]).unwrap();
+    let selected = ring.manual_key_down(second(41)).unwrap();
+    assert_eq!(selected.meeting_window, second(3)..second(41));
+    assert_eq!(selected.sample_indices, 2..4);
+    assert_eq!(ring.received_samples(), 4);
+    let pairs: Vec<_> = selected.samples.iter().map(|s| (s.at, s.value)).collect();
+    assert_eq!(pairs, [(second(4), 0.5), (second(40), 0.0)]);
+}
+
+#[test]
+fn manual_cancel_discards_the_open_fragment_and_leaves_lookback_available() {
+    let mut ring = AudioRing::default();
+    ring.resume(Duration::ZERO).unwrap();
+    assert!(ring.manual_key_down(Duration::ZERO).is_none());
+    send_counter(&mut ring, 0, 4);
+    ring.cancel_manual();
+    assert!(ring.manual_key_down(sample_time(4)).is_none());
+    ring.manual_key_up();
+    send_counter(&mut ring, 4, 6);
+    assert_counter(&ring, sample_time(6), 30, 0, 6);
+    assert!(ring.manual_key_down(sample_time(6)).is_none());
+    ring.manual_key_up();
+    send_counter(&mut ring, 6, 8);
+    let fresh = ring.manual_key_down(sample_time(8)).unwrap();
+    assert_eq!(fresh.sample_indices, 6..8);
+    assert_eq!(
+        fresh.samples.iter().map(|s| s.value).collect::<Vec<_>>(),
+        [6.0, 7.0]
+    );
+}
+
+#[test]
+fn manual_stop_disables_input_and_the_next_meeting_has_no_old_selection() {
+    let mut ring = AudioRing::default();
+    assert!(ring.manual_key_down(Duration::ZERO).is_none());
+    ring.resume(Duration::ZERO).unwrap();
+    assert!(ring.manual_key_down(Duration::ZERO).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(Duration::ZERO).is_none());
+    send_counter(&mut ring, 0, 4);
+    ring.stop();
+    assert!(
+        ring.lookback(sample_time(4), Duration::from_secs(30))
+            .is_none()
+    );
+    assert!(ring.push(sample_time(4), &[5.0]).is_err());
+    assert_eq!(ring.received_samples(), 0);
+    ring.resume(Duration::ZERO).unwrap();
+    ring.push(Duration::ZERO, &[8.0]).unwrap();
+    assert!(ring.manual_key_down(sample_time(1)).is_none());
+    ring.manual_key_up();
+    assert!(ring.manual_key_down(sample_time(1)).is_none());
+    ring.manual_key_up();
+    ring.push(sample_time(1), &[9.0]).unwrap();
+    let fresh = ring.manual_key_down(sample_time(2)).unwrap();
+    assert_eq!(fresh.sample_indices, 1..2);
+    assert_eq!(fresh.samples.len(), 1);
+    assert_eq!(fresh.samples[0].value, 9.0);
+}
+
+#[test]
+fn manual_pause_drops_the_selection_but_keeps_meeting_indices() {
+    let mut ring = AudioRing::default();
+    ring.resume(Duration::ZERO).unwrap();
+    assert!(ring.manual_key_down(Duration::ZERO).is_none());
+    ring.manual_key_up();
+    send_counter(&mut ring, 0, 3);
+    ring.pause();
+    assert!(ring.manual_key_down(sample_time(3)).is_none());
+    ring.manual_key_up();
+    ring.resume(sample_time(5)).unwrap();
+    assert!(ring.manual_key_down(sample_time(5)).is_none());
+    ring.manual_key_up();
+    ring.push(sample_time(5), &[12.0]).unwrap();
+    let fresh = ring.manual_key_down(sample_time(6)).unwrap();
+    assert_eq!(fresh.sample_indices, 3..4);
+    assert_eq!(fresh.samples.len(), 1);
+    assert_eq!(fresh.samples[0].value, 12.0);
+}
