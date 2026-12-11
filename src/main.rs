@@ -10,9 +10,15 @@ use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod hotkeys;
+#[cfg(windows)]
 mod live;
 #[cfg(windows)]
 mod normalize;
+#[cfg(windows)]
+mod select_live;
+#[cfg(windows)]
+mod selection;
 
 const RATE: i32 = meetyai::SAMPLE_RATE as i32;
 const CHUNK: usize = 1600;
@@ -49,24 +55,23 @@ fn current_text(asr: &OnlineRecognizer, stream: &OnlineStream) -> Result<String,
         .text)
 }
 
-struct Speech {
+struct Speech<'a> {
     stream: OnlineStream,
-    asr: OnlineRecognizer,
+    asr: &'a OnlineRecognizer,
     previous: String,
     sent: u64,
 }
 
-impl Speech {
-    fn open(model: &Path) -> Result<Self, Box<dyn Error>> {
-        let asr = recognizer(model)?;
+impl<'a> Speech<'a> {
+    fn new(asr: &'a OnlineRecognizer) -> Self {
         let stream = asr.create_stream();
         stream.accept_waveform(RATE, &[0.0; 4000]);
-        Ok(Self {
+        Self {
             stream,
             asr,
             previous: String::new(),
             sent: 0,
-        })
+        }
     }
 
     fn feed(&mut self, samples: &[f32]) -> Result<Option<(u64, &str)>, Box<dyn Error>> {
@@ -75,7 +80,7 @@ impl Speech {
         }
         self.stream.accept_waveform(RATE, samples);
         self.sent += samples.len() as u64;
-        let text = current_text(&self.asr, &self.stream)?;
+        let text = current_text(self.asr, &self.stream)?;
         let changed = !text.is_empty() && text != self.previous;
         self.previous = text;
         Ok(changed.then_some((self.sent, self.previous.as_str())))
@@ -84,7 +89,7 @@ impl Speech {
     fn finish(self) -> Result<String, Box<dyn Error>> {
         self.stream.accept_waveform(RATE, &[0.0; 6400]);
         self.stream.input_finished();
-        current_text(&self.asr, &self.stream)
+        current_text(self.asr, &self.stream)
     }
 }
 
@@ -129,7 +134,8 @@ fn transcribe(model: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
     }
 
     let total = reader.duration();
-    let mut speech = Speech::open(model)?;
+    let asr = recognizer(model)?;
+    let mut speech = Speech::new(&asr);
     eprintln!(
         "sherpa-onnx {} / T-one / CPU, {total} отсчётов, {RATE} Гц",
         sherpa_onnx::version()
@@ -156,27 +162,42 @@ fn transcribe(model: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn capture_duration(arg: &Path) -> Result<Duration, Box<dyn Error>> {
+    arg.to_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| (1..=60).contains(n))
+        .map(Duration::from_secs)
+        .ok_or_else(|| "Длительность должна быть 1..=60 секунд".into())
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     #[cfg(windows)]
     match args.as_slice() {
         [cmd] if cmd.as_os_str() == "outputs" => return live::outputs(),
-        [cmd, model, id, secs] if cmd.as_os_str() == "loopback" => {
-            let seconds = secs
-                .to_str()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|n| (1..=60).contains(n))
-                .ok_or("Длительность должна быть 1..=60 секунд")?;
-            return live::run(
+        [cmd, model, id, secs, window] if cmd.as_os_str() == "select" => {
+            let seconds = capture_duration(secs)?;
+            let window = match window.to_str() {
+                Some("20") => Duration::from_secs(20),
+                Some("30") => Duration::from_secs(30),
+                _ => return Err("Окно выбора должно быть 20 или 30 секунд".into()),
+            };
+            return select_live::run(
                 model,
                 id.to_str().ok_or("Некорректный ID выхода")?,
-                Duration::from_secs(seconds),
+                seconds,
+                window,
             );
+        }
+        [cmd, model, id, secs] if cmd.as_os_str() == "loopback" => {
+            let seconds = capture_duration(secs)?;
+            return live::run(model, id.to_str().ok_or("Некорректный ID выхода")?, seconds);
         }
         _ => {}
     }
     let [model, wav] = args.as_slice() else {
-        return Err("Использование: meetyai <каталог модели> <файл.wav> | outputs | loopback <каталог модели> <ID выхода> <секунды 1..=60>".into());
+        return Err("Использование: meetyai <каталог модели> <файл.wav> | outputs | loopback <каталог модели> <ID выхода> <секунды 1..=60> | select <каталог модели> <ID выхода> <секунды 1..=60> <20|30>".into());
     };
     transcribe(model, wav)
 }

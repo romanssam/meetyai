@@ -10,6 +10,7 @@ sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["share
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "=0.28.0"
+windows = { version = "=0.62.2", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 sha2 = "=0.11.3"

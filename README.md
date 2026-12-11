@@ -31,8 +31,7 @@ The second press returns the samples received so far within the marked window.
 An empty window returns no result. `cancel_manual()` discards the open selection
 and keeps the history. `pause()` clears both buffers but keeps the meeting
 counter. `stop()` also resets the counter for a new meeting. The open selection
-uses memory proportional to the number of samples it receives. These commands
-are not yet wired to live capture or Windows hotkeys.
+uses memory proportional to the number of samples it receives. The Windows `select` command uses the same ring for live capture.
 
 ## Run
 
@@ -54,3 +53,41 @@ cargo run --locked -- loopback $model $id 10
 The last argument sets the capture duration in seconds (1–60). Loopback includes every sound playing on that output. Isolate the output before starting. The tool does not open a microphone or save captured audio.
 
 Type `stop` and press Enter to cancel without a final transcript. Closing standard input also cancels capture. If the output becomes unavailable, enter `retry <output-id>` to select it again or `quit` to exit.
+
+### Select part of the Windows output
+
+Use an isolated output on which everyone has agreed to capture audio. Loopback
+includes other apps and any microphone monitoring routed to that output. The
+app opens only the specified render endpoint. It keeps audio in RAM.
+
+```powershell
+cargo run --locked -- select $model $id 45 20
+```
+
+The example listens for up to 45 seconds and uses a 20-second lookback. The
+capture limit is 1–60 seconds. Use `30` instead of `20` for a longer lookback.
+Keep standard input open. After `ready`, either shortcut also works when
+another window has focus.
+
+| Action | Effect |
+|---|---|
+| Ctrl+Alt+F9 | Select the preceding 20 or 30 seconds of available audio. |
+| Ctrl+Alt+F10 | Press once to start a manual interval. Release and press again to finish. |
+| Type `cancel` and press Enter | Discard the open manual interval. The ring stays available. |
+| Type `stop` and press Enter, or close standard input | Stop the session and suppress unfinished results. |
+| After an output error, type `retry <output-id> [seconds]` | Start a fresh capture on the explicit output. The optional duration can shorten the next attempt. |
+
+Each completed interval goes to its own local T-one stream. The terminal shows
+its meeting-time boundaries, sample indices and recognized words. The end is
+exclusive. Holding a shortcut produces one command. If either shortcut is
+already registered, the app names the unavailable combination and exits before
+capture. A lost output closes its capture and clears both audio buffers.
+Unfinished manual intervals are discarded on timeout.
+
+WASAPI timestamps and Windows hotkey message times are aligned to the
+performance counter. Accuracy at the keyboard is limited by the Windows message
+timestamp. A late packet can belong before a keypress. The selector waits until
+both inputs cover the boundary. If Windows sends no packets, the result can
+wait until the next packet or the capture deadline. No samples are invented
+during the gap. Decoding runs on another thread. If two fragments are already
+waiting for that thread, a further selection reports that the recognizer is busy.

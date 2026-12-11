@@ -27,7 +27,7 @@ enum Event {
 }
 
 #[derive(Debug)]
-struct OutputError(String);
+pub(super) struct OutputError(pub(super) String);
 
 impl fmt::Display for OutputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -38,19 +38,30 @@ impl fmt::Display for OutputError {
 impl Error for OutputError {}
 
 #[derive(Default)]
-struct SessionStop {
+pub(super) struct SessionStop {
     requested: AtomicBool,
     publishing: Mutex<()>,
 }
 
 impl SessionStop {
-    fn requested(&self) -> bool {
+    pub(super) fn requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
     }
 
-    fn request(&self) {
+    pub(super) fn request(&self) {
         self.requested.store(true, Ordering::Release);
         drop(self.publishing.lock().unwrap());
+    }
+
+    pub(super) fn publish_if_running(
+        &self,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _publishing = self.publishing.lock().unwrap();
+        if !self.requested() {
+            publish()?;
+        }
+        Ok(())
     }
 
     fn decode_and_publish<T>(
@@ -78,7 +89,8 @@ fn session(
     stop: &SessionStop,
 ) -> Result<(), Box<dyn Error>> {
     let name = device::output_name(id).map_err(|e| OutputError(e.to_string()))?;
-    let mut speech = Speech::open(model)?;
+    let asr = crate::recognizer(model)?;
+    let mut speech = Speech::new(&asr);
     if stop.requested() {
         eprintln!("Остановлено до открытия выхода");
         return Ok(());
@@ -186,9 +198,8 @@ fn session(
     Ok(())
 }
 
-pub fn run(model: &Path, initial: &str, duration: Duration) -> Result<(), Box<dyn Error>> {
-    let stop = Arc::new(SessionStop::default());
-    let input_stop = Arc::clone(&stop);
+pub(super) fn console_input(stop: &Arc<SessionStop>) -> mpsc::Receiver<String> {
+    let input_stop = Arc::clone(stop);
     let (commands, input) = mpsc::channel();
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -201,6 +212,12 @@ pub fn run(model: &Path, initial: &str, duration: Duration) -> Result<(), Box<dy
         }
         input_stop.request();
     });
+    input
+}
+
+pub fn run(model: &Path, initial: &str, duration: Duration) -> Result<(), Box<dyn Error>> {
+    let stop = Arc::new(SessionStop::default());
+    let input = console_input(&stop);
     let mut id = initial.to_owned();
     loop {
         match session(model, &id, duration, &stop) {

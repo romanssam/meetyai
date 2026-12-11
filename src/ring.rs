@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::SAMPLE_RATE;
 
 const HISTORY: Duration = Duration::from_secs(30);
+#[cfg(test)]
 const CAPACITY: usize = HISTORY.as_secs() as usize * SAMPLE_RATE as usize;
 const SAMPLE_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / SAMPLE_RATE as u64);
 
@@ -83,6 +84,10 @@ impl AudioRing {
         self.manual = None;
     }
 
+    pub fn is_manual_open(&self) -> bool {
+        self.manual.is_some()
+    }
+
     pub fn manual_key_up(&mut self) {
         self.manual_key_held = false;
     }
@@ -134,20 +139,47 @@ impl AudioRing {
             .checked_add(count)
             .ok_or("Sample count overflow")?;
 
-        if let Some(open) = &mut self.manual {
-            open.samples.extend(
-                timed_samples(packet_start, samples).skip_while(|sample| sample.at < open.start),
-            );
+        self.append(end, received, timed_samples(packet_start, samples));
+        Ok(())
+    }
+
+    pub fn push_timed(
+        &mut self,
+        before: Duration,
+        samples: &[TimedSample],
+    ) -> Result<(), &'static str> {
+        if self.active_since.is_none()
+            || before < self.packet_end
+            || samples.first().is_some_and(|s| s.at < self.packet_end)
+            || samples.last().is_some_and(|s| s.at >= before)
+            || samples.windows(2).any(|pair| pair[1].at <= pair[0].at)
+        {
+            return Err("Timestamped samples are outside the ordered capture interval");
         }
+        let received = self
+            .received
+            .checked_add(samples.len() as u64)
+            .ok_or("Sample count overflow")?;
+        self.append(before, received, samples.iter().cloned());
+        Ok(())
+    }
+
+    fn append(&mut self, end: Duration, received: u64, samples: impl Iterator<Item = TimedSample>) {
         let cutoff = end.saturating_sub(HISTORY);
         let expired = self.samples.partition_point(|sample| sample.at < cutoff);
         self.samples.drain(..expired);
-        let tail = &samples[samples.len().saturating_sub(CAPACITY)..];
-        let start = end - SAMPLE_PERIOD * tail.len() as u32;
-        self.samples.extend(timed_samples(start, tail));
+        for sample in samples {
+            if let Some(open) = &mut self.manual
+                && sample.at >= open.start
+            {
+                open.samples.push(sample.clone());
+            }
+            if sample.at >= cutoff {
+                self.samples.push_back(sample);
+            }
+        }
         self.packet_end = end;
         self.received = received;
-        Ok(())
     }
 
     pub fn lookback(&self, at: Duration, window: Duration) -> Option<Selection<'_>> {

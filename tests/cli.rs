@@ -94,3 +94,50 @@ fn damaged_wav_is_rejected_before_model_loading() {
     );
     assert!(output.stdout.is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn select_validates_the_window_and_duration_before_accessing_windows() {
+    for (seconds, window, error) in [
+        ("0", "20", "1..=60"),
+        ("61", "30", "1..=60"),
+        ("10", "25", "20 или 30"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_meetyai"))
+            .args(["select", "absent", "unused", seconds, window])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(log.contains(error));
+        assert!(!log.contains("ready") && result.stdout.is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn select_retries_only_the_requested_output_without_opening_audio() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut process = Command::new(env!("CARGO_BIN_EXE_meetyai"))
+        .args(["select", "absent", "missing-select-A", "10", "20"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"retry missing-select-B\nquit\n")
+        .unwrap();
+    let result = process.wait_with_output().unwrap();
+    let log = String::from_utf8(result.stderr).unwrap();
+    assert!(!result.status.success());
+    assert!(
+        log.contains("недоступен: missing-select-A")
+            && log.contains("недоступен: missing-select-B")
+    );
+    assert!(!log.contains("ready") && result.stdout.is_empty());
+}
