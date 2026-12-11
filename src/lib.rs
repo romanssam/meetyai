@@ -2,6 +2,7 @@
 pub mod device;
 #[cfg(windows)]
 pub mod hotkeys;
+pub mod knowledge;
 #[cfg(windows)]
 pub mod normalize;
 pub mod ring;
