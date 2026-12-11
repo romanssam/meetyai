@@ -1,6 +1,8 @@
 # meetyai
 
-A Windows command-line tool for streaming Russian speech recognition with sherpa-onnx and the T-one model. It accepts an 8 kHz mono PCM16 WAV file or audio playing on a selected Windows output.
+MeetyAI runs on your own hardware. It transcribes calls locally and uses your chosen AI agent to answer questions with context from Jira, pull requests, MCP tools, and your local vector knowledge base.
+
+With local agents and sources, all meeting data stays on your machine. If you connect an external provider or service, your requests go directly to it. MeetyAI collects no user data, sends no telemetry, and never routes your traffic through its own servers.
 
 ## Build
 
