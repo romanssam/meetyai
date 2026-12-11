@@ -13,6 +13,16 @@ cargo build --locked
 cargo test --locked
 ```
 
+To test the 30-second audio history without opening an audio device, run:
+
+```powershell
+cargo test --locked --lib --test ring
+```
+
+These tests select the last 20 or 30 seconds of meeting time. Numbered samples
+mark the exact boundaries. A gap between packets advances the meeting clock
+and adds zero samples to the received count.
+
 ## Run
 
 Download the [streaming T-one model](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-ctc/t-one-ctc-models.html) and extract it. Set `$model` to the directory containing `model.onnx` and `tokens.txt`.

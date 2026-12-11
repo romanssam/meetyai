@@ -14,7 +14,7 @@ mod live;
 #[cfg(windows)]
 mod normalize;
 
-const RATE: i32 = 8000;
+const RATE: i32 = meetyai::SAMPLE_RATE as i32;
 const CHUNK: usize = 1600;
 
 fn model_file(dir: &Path, name: &str) -> Result<String, Box<dyn Error>> {
