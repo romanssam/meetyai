@@ -1,38 +1,33 @@
-# meetyai · первый шаг тикета 01
+# meetyai
 
-Консольная программа читает русский WAV в темпе записи и показывает, как меняется расшифровка. Распознавание выполняется на процессоре в Windows. Для запуска готовой программы Python не нужен.
+A Windows command-line tool for streaming Russian speech recognition with sherpa-onnx and the T-one model. It accepts an 8 kHz mono PCM16 WAV file or audio playing on a selected Windows output.
 
-## Запустить на этом компьютере
+## Build
 
-```powershell
-Set-Location -LiteralPath 'D:\Pets\meetyai'
-$lab = 'D:\Work\local-meeting-asr-lab'
-$model = Join-Path $lab 'sherpa-onnx-streaming-t-one-russian-2025-09-08'
-& .\target\debug\meetyai.exe $model (Join-Path $model '0.wav')
-```
-
-Первый аргумент указывает папку с `model.onnx` и `tokens.txt`. Второй указывает сам WAV. Оставьте DLL рядом с `meetyai.exe`.
-
-| Данные | Кто их передаёт и что получается |
-|---|---|
-| WAV → Rust | Программа читает один канал, 16-битные целые отсчёты PCM, 8000 отсчётов в секунду. Отсчёт — одно измерение звукового сигнала. |
-| Rust → sherpa-onnx / T-one | Каждые 200 мс программа передаёт до 1600 отсчётов. Последняя порция может быть короче. |
-| T-one → терминал | `partial 6400/50880 н` означает, что на первых 6400 отсчётах модель предложила «н». Следующий черновик заменяет предыдущий. |
-| Конец входа → терминал | Ожидаемый финал — `final ну сейчас к тебе приедет бригада давай давай я жду`. На тишине программа выводит пустой `final` и сообщает «Речь не найдена». |
-
-Чтобы увидеть ошибку, замените второй аргумент пути к WAV на `(Join-Path $lab 'silence-16000.wav')`. Программа укажет ожидаемые 8000 Гц и фактические 16000 Гц. В PowerShell значение `$LASTEXITCODE` будет равно 1.
-
-## Повторить сборку
-
-Для этого компьютера инструменты Microsoft уже подготовлены в профиле пользователя. В новом PowerShell выполните команды из корня проекта.
+Use a Windows x64 MSVC Rust toolchain, Visual C++ Build Tools and the Windows SDK. From the repository root, run:
 
 ```powershell
-. "$env:LOCALAPPDATA\meetyai-toolchain\activate.ps1"
-$env:SHERPA_ONNX_ARCHIVE_DIR = Join-Path $env:LOCALAPPDATA 'meetyai/build-deps'
-cargo build --locked --offline
-cargo test --locked --offline
+cargo build --locked
+cargo test --locked
 ```
 
-На другом компьютере понадобятся Rust для `x86_64-pc-windows-msvc`, средства сборки C++ для x64 и Windows SDK. Для первой сборки с пустым кэшем запустите `cargo build --locked` из среды разработчика Visual Studio. По умолчанию Cargo загружает пакеты, а сборочный скрипт sherpa-onnx получает [готовые библиотеки для Windows x64](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4). Модель, словарь и WAV указываются отдельно. Способ повторной сборки с `--offline` использует ранее загруженные зависимости.
+## Run
 
-В этой версии нет захвата с устройства или подключения к агенту. Тикет 01 продолжается проверкой системного звука Windows через WASAPI loopback.
+Download the [streaming T-one model](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-ctc/t-one-ctc-models.html) and extract it. Set `$model` to the directory containing `model.onnx` and `tokens.txt`.
+
+```powershell
+$model = Read-Host 'Model directory'
+cargo run --locked -- $model (Join-Path $model '0.wav')
+```
+
+For WASAPI loopback, list the active outputs and copy the full ID of the output you intend to capture.
+
+```powershell
+cargo run --locked -- outputs
+$id = Read-Host 'Output ID'
+cargo run --locked -- loopback $model $id 10
+```
+
+The last argument sets the capture duration in seconds (1–60). Loopback includes every sound playing on that output. Isolate the output before starting. The tool does not open a microphone or save captured audio.
+
+Type `stop` and press Enter to cancel without a final transcript. Closing standard input also cancels capture. If the output becomes unavailable, enter `retry <output-id>` to select it again or `quit` to exit.

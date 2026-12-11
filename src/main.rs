@@ -7,6 +7,13 @@ use std::time::{Duration, Instant};
 use hound::{SampleFormat, WavReader};
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
 
+#[cfg(windows)]
+mod device;
+#[cfg(windows)]
+mod live;
+#[cfg(windows)]
+mod normalize;
+
 const RATE: i32 = 8000;
 const CHUNK: usize = 1600;
 
@@ -42,6 +49,67 @@ fn current_text(asr: &OnlineRecognizer, stream: &OnlineStream) -> Result<String,
         .text)
 }
 
+struct Speech {
+    stream: OnlineStream,
+    asr: OnlineRecognizer,
+    previous: String,
+    sent: u64,
+}
+
+impl Speech {
+    fn open(model: &Path) -> Result<Self, Box<dyn Error>> {
+        let asr = recognizer(model)?;
+        let stream = asr.create_stream();
+        stream.accept_waveform(RATE, &[0.0; 4000]);
+        Ok(Self {
+            stream,
+            asr,
+            previous: String::new(),
+            sent: 0,
+        })
+    }
+
+    fn feed(&mut self, samples: &[f32]) -> Result<Option<(u64, &str)>, Box<dyn Error>> {
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        self.stream.accept_waveform(RATE, samples);
+        self.sent += samples.len() as u64;
+        let text = current_text(&self.asr, &self.stream)?;
+        let changed = !text.is_empty() && text != self.previous;
+        self.previous = text;
+        Ok(changed.then_some((self.sent, self.previous.as_str())))
+    }
+
+    fn finish(self) -> Result<String, Box<dyn Error>> {
+        self.stream.accept_waveform(RATE, &[0.0; 6400]);
+        self.stream.input_finished();
+        current_text(&self.asr, &self.stream)
+    }
+}
+
+fn print_partial(partial: Option<(u64, &str)>, total: Option<u32>) -> io::Result<()> {
+    if let Some((sent, text)) = partial {
+        let mut out = io::stdout().lock();
+        match total {
+            Some(total) => writeln!(out, "partial {sent}/{total} {text}")?,
+            None => writeln!(out, "partial {sent} {text}")?,
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn print_final(text: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if text.trim().is_empty() {
+        eprintln!("Речь не найдена");
+        writeln!(out, "final")
+    } else {
+        writeln!(out, "final {}", text.trim())
+    }
+}
+
 fn transcribe(model: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
     let mut reader = WavReader::open(wav)
         .map_err(|e| format!("Не удалось прочитать WAV {}: {e}", wav.display()))?;
@@ -61,9 +129,7 @@ fn transcribe(model: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
     }
 
     let total = reader.duration();
-    let asr = recognizer(model)?;
-    let stream = asr.create_stream();
-    stream.accept_waveform(RATE, &[0.0; 4000]);
+    let mut speech = Speech::open(model)?;
     eprintln!(
         "sherpa-onnx {} / T-one / CPU, {total} отсчётов, {RATE} Гц",
         sherpa_onnx::version()
@@ -71,8 +137,6 @@ fn transcribe(model: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let mut samples = reader.samples::<i16>();
     let mut sent = 0;
-    let mut previous = String::new();
-    let mut output = io::stdout().lock();
     while sent < total {
         let block: Vec<f32> = samples
             .by_ref()
@@ -86,31 +150,33 @@ fn transcribe(model: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
         sent += block.len() as u32;
         let elapsed_audio = Duration::from_secs_f64(f64::from(sent) / f64::from(RATE));
         std::thread::sleep(elapsed_audio.saturating_sub(start.elapsed()));
-        stream.accept_waveform(RATE, &block);
-        let text = current_text(&asr, &stream)?;
-        if !text.is_empty() && text != previous {
-            writeln!(output, "partial {sent}/{total} {text}")?;
-            output.flush()?;
-        }
-        previous = text;
+        print_partial(speech.feed(&block)?, Some(total))?;
     }
-
-    stream.accept_waveform(RATE, &[0.0; 6400]);
-    stream.input_finished();
-    let text = current_text(&asr, &stream)?;
-    if text.trim().is_empty() {
-        eprintln!("Речь не найдена");
-        writeln!(output, "final")?;
-    } else {
-        writeln!(output, "final {}", text.trim())?;
-    }
+    print_final(&speech.finish()?)?;
     Ok(())
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    #[cfg(windows)]
+    match args.as_slice() {
+        [cmd] if cmd.as_os_str() == "outputs" => return live::outputs(),
+        [cmd, model, id, secs] if cmd.as_os_str() == "loopback" => {
+            let seconds = secs
+                .to_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| (1..=60).contains(n))
+                .ok_or("Длительность должна быть 1..=60 секунд")?;
+            return live::run(
+                model,
+                id.to_str().ok_or("Некорректный ID выхода")?,
+                Duration::from_secs(seconds),
+            );
+        }
+        _ => {}
+    }
     let [model, wav] = args.as_slice() else {
-        return Err("Использование: meetyai <каталог модели> <файл.wav>".into());
+        return Err("Использование: meetyai <каталог модели> <файл.wav> | outputs | loopback <каталог модели> <ID выхода> <секунды 1..=60>".into());
     };
     transcribe(model, wav)
 }
