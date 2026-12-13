@@ -2,3 +2,13 @@
 identifier = "allow-capture-controls"
 description = "List capture devices and start or stop the local transcript session."
 commands.allow = ["devices", "start_session", "stop_session"]
+
+[[permission]]
+identifier = "allow-settings"
+description = "Manage local preferences and verify selected connections."
+commands.allow = ["get_settings", "save_settings", "check_codex", "login_codex", "inspect_agent", "check_agent", "inspect_mcp", "check_mcp"]
+
+[[permission]]
+identifier = "allow-meetings"
+description = "Manage meeting cards, stream answers and read authorized sources."
+commands.allow = ["library", "open_meeting", "create_meeting", "save_context", "save_meeting", "open_evidence", "ask", "cancel_answer", "save_group", "delete_group", "move_meeting", "unlink_meeting", "delete_meeting", "retry_cleanup", "check_paste"]

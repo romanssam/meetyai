@@ -367,6 +367,112 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn idle_resolves_hotkeys_without_samples_and_live_pcm_is_emitted_once() {
+        let ms = Duration::from_millis;
+        let mut session = session(8000, 1, 20);
+        session.command(ms(20), Command::Manual).unwrap();
+        session.idle(ms(30)).unwrap();
+        assert!(matches!(
+            &session.advance(ms(30)).unwrap()[..],
+            [Outcome::Started]
+        ));
+        session.packet(ms(50), 0, &[0.25; 80]).unwrap();
+        session.command(ms(100), Command::Manual).unwrap();
+        session.idle(ms(130)).unwrap();
+        let mut played = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut consume = |step: TimelineStep<'_, Command>| {
+            match step {
+                TimelineStep::Samples(samples) => {
+                    played.extend(samples.iter().map(|s| (s.at, s.value)))
+                }
+                TimelineStep::Boundary(command, boundary) => outcomes.push(boundary.apply(command)),
+            }
+            Ok(())
+        };
+        session.advance_events(ms(150), &mut consume).unwrap();
+        session.idle(ms(180)).unwrap();
+        session.advance_events(ms(190), &mut consume).unwrap();
+        session.packet(ms(200), 80, &[0.5; 80]).unwrap();
+        session.finish_events(ms(220), consume).unwrap();
+        let clips = selected(outcomes);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].meeting_window, ms(20)..ms(100));
+        assert_eq!(played.len(), 160);
+        assert!(
+            clips[0]
+                .samples
+                .iter()
+                .map(|s| (s.at, s.value))
+                .eq(played[..80].iter().copied())
+        );
+        assert_eq!(played[0], (ms(50), 0.25));
+        assert_eq!(played[80], (ms(200), 0.5));
+    }
+
+    #[test]
+    fn streaming_boundaries_select_exact_samples_across_a_long_interval_using_only_the_ring() {
+        let sec = Duration::from_secs;
+        let us = Duration::from_micros;
+        let start = us(187);
+        let end = sec(75) + us(313);
+        let mut timeline = SelectionSession::new(8000, 1, Duration::ZERO, sec(30)).unwrap();
+        timeline.command(start, true).unwrap();
+        timeline.command(end, false).unwrap();
+        let mut active = false;
+        let mut count = 0;
+        let mut first = None;
+        let mut last = None;
+        let mut visit = |step: TimelineStep<'_, bool>| {
+            match step {
+                TimelineStep::Boundary(open, _) => active = open,
+                TimelineStep::Samples(samples) if active => {
+                    first.get_or_insert(samples[0].at);
+                    last = samples.last().map(|sample| sample.at);
+                    count += samples.len();
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        let pcm = vec![0.25; 8000];
+        for second in 0..76 {
+            timeline.packet(sec(second), second * 8000, &pcm).unwrap();
+            timeline
+                .advance_events(sec(second + 1), &mut visit)
+                .unwrap();
+            assert!(!timeline.ring.is_manual_open());
+            if let Some(history) = timeline.ring.lookback(sec(second), sec(30)) {
+                assert!(history.samples.len() <= 30 * 8000);
+            }
+        }
+        timeline.finish_events(sec(76), visit).unwrap();
+        assert_eq!(first, Some(us(250)));
+        assert_eq!(last, Some(sec(75) + us(250)));
+        assert_eq!(count, 75 * 8000 + 1);
+    }
+
+    #[test]
+    fn early_idle_does_not_flush_a_packet_before_its_final_frame() {
+        let ms = Duration::from_millis;
+        let mut session = session(48000, 2, 30);
+        session.packet(ms(20), 0, &[0.25; 960]).unwrap();
+        session.idle(ms(25)).unwrap();
+        session.command(ms(35), Command::Lookback).unwrap();
+        assert!(session.advance(ms(40)).unwrap().is_empty());
+        session.idle(ms(70)).unwrap();
+        let clip = selected(session.advance(ms(70)).unwrap()).pop().unwrap();
+        assert_eq!(clip.meeting_window, Duration::ZERO..ms(35));
+        assert_eq!(clip.samples.len(), 80);
+        assert!(
+            clip.samples
+                .iter()
+                .all(|s| (ms(20)..ms(30)).contains(&s.at))
+        );
+        assert!(session.packet(ms(65), 480, &[0.25; 960]).is_err());
+    }
+
     fn marker(hz: f64, seconds: f64) -> f32 {
         (std::f64::consts::TAU * hz * seconds).sin() as f32
     }

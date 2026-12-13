@@ -7,19 +7,24 @@ export type CaptureConfiguration = {
   output: string;
   input: string;
   microphoneEnabled: boolean;
+  saveAudio: boolean;
+  saveTranscript: boolean;
   lookback: Lookback;
   model: string;
 };
 
 export const initialConfiguration: CaptureConfiguration = {
-  output: "", input: "", microphoneEnabled: false, lookback: 20, model: "",
+  output: "", input: "", microphoneEnabled: false, saveAudio: false, saveTranscript: false, lookback: 20, model: "",
 };
 
 export type CaptureRequest = {
+  meetingKey?: string;
   output: string;
   microphone: string | null;
   lookback: Lookback;
   model: string;
+  saveAudio?: boolean;
+  saveTranscript?: boolean;
 };
 
 export function availableConfiguration(config: CaptureConfiguration, devices: Devices): CaptureConfiguration {
@@ -37,6 +42,8 @@ export function captureRequest(config: CaptureConfiguration): CaptureRequest | n
     microphone: config.microphoneEnabled ? config.input : null,
     lookback: config.lookback,
     model: config.model.trim(),
+    ...(config.saveAudio && { saveAudio: true }),
+    ...(config.saveTranscript && { saveTranscript: true }),
   };
 }
 

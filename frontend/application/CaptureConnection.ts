@@ -3,6 +3,7 @@ import type { CaptureGateway } from "./CaptureGateway";
 
 type Status = Extract<CaptureEvent, { type: "status" }>;
 type Run = {
+  attempt: string;
   started: Promise<void>;
   stopping?: Promise<void>;
   terminalReceived?: () => void;
@@ -42,10 +43,10 @@ export class CaptureConnection {
 
   async start(config: CaptureRequest) {
     if (this.current) return;
-    const run: Run = { started: Promise.resolve(), phase: "starting" };
+    const run: Run = { attempt: crypto.randomUUID(), started: Promise.resolve(), phase: "starting" };
     this.current = run;
     this.publish({ type: "begin" });
-    run.started = Promise.resolve().then(() => this.gateway.start(config, event => this.receive(run, event)));
+    run.started = Promise.resolve().then(() => this.gateway.start(config, event => this.receive(run, event), run.attempt));
     try {
       await run.started;
     } catch (error) {
@@ -59,7 +60,7 @@ export class CaptureConnection {
     this.publish({ type: "stop" });
     const eventsDrained = new Promise<void>(resolve => { run.terminalReceived = resolve; });
     run.stopping = run.started.then(async () => {
-      if (!run.terminal) await this.gateway.stop();
+      if (!run.terminal) await this.gateway.stop(run.attempt);
       await eventsDrained;
     });
     try {
@@ -78,6 +79,6 @@ export class CaptureConnection {
     const run = this.current;
     this.current = null;
     run?.terminalReceived?.();
-    if (run && !run.stopping) void run.started.then(() => this.gateway.stop()).catch(() => {});
+    if (run && !run.stopping) void run.started.then(() => this.gateway.stop(run.attempt)).catch(() => {});
   }
 }

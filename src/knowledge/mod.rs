@@ -1,12 +1,27 @@
 mod cards;
+mod chat;
+mod groups;
 mod import;
+mod provenance;
+mod recordings;
+mod selection;
+mod settings;
+mod work;
 
 use std::path::Path;
 
 use rusqlite::{Connection, Row, ToSql, TransactionBehavior, params};
 
-pub use cards::{EntryKind, MeetingCard, MeetingEntry, ProjectContext};
+pub use cards::{
+    ContextSummary, EntryKind, MeetingCard, MeetingContext, MeetingEntry, MeetingSummary,
+    ProjectContext,
+};
+pub use chat::{ChatMessage, Evidence};
+pub use groups::MeetingGroup;
 pub use import::{SourceFragment, SourceImport};
+pub use recordings::Recording;
+pub use settings::{Attempt, ToolGrant};
+pub use work::WorkStep;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -20,8 +35,11 @@ pub enum Search<'a> {
     Text(&'a str),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Hit {
+    #[serde(skip)]
+    scope_id: i64,
     pub id: i64,
     pub key: String,
     pub quote: String,
@@ -33,10 +51,13 @@ pub struct Hit {
     pub time_ms: Option<i64>,
     pub anchor_source: Option<String>,
     pub meeting_key: Option<String>,
+    pub origin: Option<i64>,
+    pub version: i64,
 }
 
 fn read_hit(row: &Row<'_>) -> rusqlite::Result<Hit> {
     Ok(Hit {
+        scope_id: row.get("scope_id")?,
         id: row.get("id")?,
         key: row.get("key")?,
         quote: row.get("quote")?,
@@ -48,6 +69,8 @@ fn read_hit(row: &Row<'_>) -> rusqlite::Result<Hit> {
         time_ms: row.get("time_ms")?,
         anchor_source: row.get("anchor_source")?,
         meeting_key: row.get("meeting_key")?,
+        origin: row.get("origin")?,
+        version: row.get("version")?,
     })
 }
 
@@ -60,14 +83,27 @@ impl KnowledgeBase {
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_one("PRAGMA user_version", [], |row| row.get(0))?;
-        match version {
-            0 => {
-                tx.execute_batch(include_str!("schema.sql"))?;
-                tx.execute_batch("PRAGMA user_version = 1")?;
-            }
-            1 => {}
-            other => return Err(format!("unsupported knowledge database version {other}").into()),
+        if !(0..=5).contains(&version) {
+            return Err(format!("unsupported knowledge database version {version}").into());
         }
+        if version == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("chat.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("chat_access.sql"))?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("linked.sql"))?;
+            tx.execute_batch(include_str!("work.sql"))?;
+            tx.execute_batch(include_str!("recordings.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("settings.sql"))?;
+        }
+        tx.execute_batch(include_str!("rights.sql"))?;
         tx.commit()?;
         Ok(Self {
             conn,
@@ -105,10 +141,37 @@ impl KnowledgeBase {
         Ok(self.hits(meeting, "WHERE v.id = ?3", &id)?.pop())
     }
 
+    pub fn search_ranked(&self, meeting: &str, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        let limit = limit.min(32);
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let exact = self.hits(
+            meeting,
+            &format!("WHERE (v.source_key = ?3 OR v.key = ?3) ORDER BY v.id LIMIT {limit}"),
+            &query.trim(),
+        )?;
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+        let terms = selection::terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.hits(
+            meeting,
+            &format!(
+                "JOIN fragment_fts ON fragment_fts.rowid = v.id
+            WHERE fragment_fts MATCH ?3 ORDER BY fragment_fts.rank, v.id LIMIT {limit}"
+            ),
+            &terms,
+        )
+    }
+
     pub fn related(&self, meeting: &str, id: i64) -> Result<Vec<Hit>> {
         self.hits(
             meeting,
-            "JOIN visible_fragments origin ON origin.scope_id = v.scope_id AND origin.id = ?3
+            "JOIN permitted_fragments origin ON origin.scope_id = v.scope_id AND origin.id = ?3
              WHERE v.source_key = origin.anchor_source OR EXISTS (
                  SELECT 1 FROM relations r
                  WHERE r.source_id = origin.source_id AND r.target_key = v.source_key
@@ -120,7 +183,7 @@ impl KnowledgeBase {
 
     fn hits(&self, meeting: &str, clause: &str, value: &dyn ToSql) -> Result<Vec<Hit>> {
         let sql = format!(
-            "SELECT v.* FROM meetings m JOIN visible_fragments v
+            "SELECT v.* FROM meetings m JOIN permitted_fragments v
              ON v.scope_id = m.id AND m.workspace = ?1 AND m.key = ?2 {clause}"
         );
         let mut stmt = self.conn.prepare(&sql)?;

@@ -432,6 +432,15 @@ mod diagnostics {
             )
             .unwrap();
         }
+        for source in [Source::System, Source::Microphone] {
+            capture_source(
+                source,
+                "absent",
+                || CaptureControl::Abort,
+                |_| panic!("unexpected capture"),
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -444,6 +453,122 @@ mod diagnostics {
         assert_eq!(frame(62_500), 3);
         assert_eq!(frame(62_501), 4);
         assert_eq!(frame(12_000_000), 480);
+    }
+
+    #[test]
+    fn drain_uses_the_next_packet_timestamp_even_if_nominal_frames_cover_stop() {
+        let mut packets = [9_900_000u64, 9_999_500, 10_099_500]
+            .into_iter()
+            .enumerate();
+        let mut reader = PacketReader {
+            read: |_: &mut [u8]| {
+                Ok(packets.next().map(|(index, timestamp)| {
+                    let mut info = BufferInfo::none();
+                    info.index = index as u64 * 80;
+                    info.timestamp = timestamp;
+                    info.flags.data_discontinuity = index == 2;
+                    (80, info)
+                }))
+            },
+            bytes: vec![0; 80 * 4],
+            samples: Vec::new(),
+            order: PacketOrder::default(),
+            rate: 8000,
+            channels: 1,
+            window: Duration::ZERO..Duration::MAX,
+            last_data_end: Duration::ZERO,
+        };
+        let mut spans = Vec::new();
+        reader
+            .drain(
+                &|| CaptureControl::StopAt(from_100ns(9_999_800)),
+                &mut |event| {
+                    if let CaptureEvent::Packet {
+                        position, samples, ..
+                    } = event
+                    {
+                        spans.push((position, samples.len()));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(spans, [(0, 80), (80, 1)]);
+    }
+
+    #[test]
+    fn drain_respects_the_stop_time_deadline_and_immediate_abort() {
+        use std::cell::Cell;
+
+        let ms = Duration::from_millis;
+        let stop = CaptureControl::StopAt(ms(999));
+        for (initial, deadline, abort_after_packet, expected) in [
+            (stop, Duration::MAX, false, 72),
+            (CaptureControl::Running, ms(999), false, 72),
+            (CaptureControl::Abort, Duration::MAX, false, 0),
+            (stop, Duration::MAX, true, 40),
+        ] {
+            let control = Cell::new(initial);
+            let mut packets = (0..3_u32).map(|index| {
+                let mut info = BufferInfo::none();
+                info.timestamp = (990 + u64::from(index) * 5) * 10_000;
+                info.index = u64::from(index) * 40;
+                info.flags.data_discontinuity = index == 2;
+                info
+            });
+            let reads = Cell::new(0);
+            let mut reader = PacketReader {
+                read: |bytes: &mut [u8]| {
+                    reads.set(reads.get() + 1);
+                    let Some(info) = packets.next() else {
+                        return Ok(None);
+                    };
+                    for (frame, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        sample.copy_from_slice(&((info.index + frame as u64) as f32).to_le_bytes());
+                    }
+                    Ok(Some((40, info)))
+                },
+                bytes: vec![0; 40 * 4],
+                samples: Vec::new(),
+                order: PacketOrder::default(),
+                rate: 8_000,
+                channels: 1,
+                window: Duration::ZERO..deadline,
+                last_data_end: Duration::ZERO,
+            };
+            let mut received = Vec::new();
+            reader
+                .drain(&|| control.get(), &mut |event| {
+                    let CaptureEvent::Packet {
+                        at,
+                        position,
+                        samples,
+                    } = event
+                    else {
+                        panic!("expected a packet");
+                    };
+                    assert_eq!(position, received.len() as u64);
+                    assert_eq!(at, ms(990) + Duration::from_micros(position * 125));
+                    received.extend_from_slice(samples);
+                    if abort_after_packet {
+                        control.set(CaptureControl::Abort);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                received,
+                (0..expected)
+                    .map(|sample| sample as f32)
+                    .collect::<Vec<_>>()
+            );
+            if initial == CaptureControl::Abort {
+                assert_eq!(reads.get(), 0);
+            }
+            if abort_after_packet {
+                assert_eq!(reads.get(), 1);
+            }
+        }
     }
 
     #[test]

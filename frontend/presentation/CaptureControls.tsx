@@ -28,6 +28,13 @@ export function CaptureControls({ capture }: { capture: Capture }) {
       </button>
     </div>
     {feedback.length > 0 && <div className={`feedback ${devices.error || session.phase === "error" ? "failure" : ""}`} role="status">{feedback.map((message, i) => <p key={i}>{message}</p>)}</div>}
+    <div className="shortcuts" aria-label="Сохранение захвата">
+      <label><input type="checkbox" disabled={busy} checked={configuration.saveAudio}
+        onChange={event => capture.setSaveAudio(event.target.checked)} /> Сохранить звук в WAV</label>
+      <label><input type="checkbox" disabled={busy} checked={configuration.saveTranscript}
+        onChange={event => capture.setSaveTranscript(event.target.checked)} /> Сохранить полную расшифровку</label>
+    </div>
+    {(configuration.saveAudio || configuration.saveTranscript) && <p className="feedback">Папка записей · %LOCALAPPDATA%\meetyai\recordings</p>}
     <div className="shortcuts">
       <Icon name="keyboard" size={17}/>
       <div className="shortcut"><kbd>Ctrl+Alt+F9</kbd><span>Последние</span><select aria-label="Длительность выделения" disabled={busy} value={configuration.lookback}

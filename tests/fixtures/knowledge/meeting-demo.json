@@ -1,0 +1,13 @@
+{
+  "key": "meeting-demo",
+  "revision": 1,
+  "recorded_at": "2026-12-12T05:00:00Z",
+  "fragments": [
+    {
+      "key": "turn-5",
+      "text": "На тестовом стенде миграция создавала дубли.",
+      "time_ms": 265000
+    }
+  ],
+  "related": ["DEMO-42"]
+}

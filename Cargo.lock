@@ -2198,6 +2198,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sherpa-onnx",
+ "tempfile",
  "url",
  "wasapi",
  "windows",
@@ -2210,10 +2211,16 @@ dependencies = [
  "hound",
  "meetyai",
  "serde",
+ "serde_json",
+ "sha2",
  "sherpa-onnx",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "tempfile",
+ "ureq",
+ "url",
+ "windows",
 ]
 
 [[package]]

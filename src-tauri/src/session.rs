@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meetyai::device::{CaptureControl, CaptureEvent, Source, from_100ns};
 use meetyai::hotkeys::{Hotkeys, Shortcut, now_100ns};
@@ -11,7 +11,7 @@ use meetyai::selection::{SelectionSession, TimelineStep};
 use meetyai::speech::{Transcript, Update, decode_clip, recognizer};
 use sherpa_onnx::OnlineRecognizer;
 
-use super::{Config, Event, input, source_id};
+use super::{Config, Event, archive, input, source_id};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Emit<'a> = &'a (dyn Fn(Event) + Sync);
@@ -62,6 +62,7 @@ enum MarkCommand {
 }
 
 struct Job {
+    queued: Instant,
     mark: Mark,
     source: Source,
     clip: ManualSelection,
@@ -88,15 +89,21 @@ fn decode_selections(
         if stopped() {
             break;
         }
+        crate::metrics::elapsed("speech.queue", job.queued);
         let result = (|| -> Result<Option<String>> {
             if asr.is_none() {
+                let load = Instant::now();
                 asr = Some(recognizer(model)?);
+                crate::metrics::elapsed("speech.load", load);
             }
-            decode_clip(
+            let start = Instant::now();
+            let result = decode_clip(
                 asr.as_ref().unwrap(),
                 job.clip.samples.iter().map(|s| s.value),
                 &stopped,
-            )
+            );
+            crate::metrics::elapsed("speech.decode", start);
+            result
         })();
         if stopped() {
             break;
@@ -148,6 +155,7 @@ struct TrackSpeech<'a> {
     transcript: Transcript<'a>,
     manual: Option<ManualSpeech<'a>>,
     last_sample: Option<Duration>,
+    archive: archive::TrackArchive,
 }
 
 impl<'a> Track<'a> {
@@ -166,6 +174,7 @@ impl<'a> Track<'a> {
                 transcript: Transcript::new(asr),
                 manual: None,
                 last_sample: None,
+                archive: archive::TrackArchive::default(),
             },
             idle: None,
         })
@@ -185,12 +194,29 @@ impl<'a> Track<'a> {
     fn finish(mut self, at: Duration, jobs: &SyncSender<Job>, emit: Emit<'_>) -> Result<()> {
         self.selection.finish_events(at, |step| {
             self.speech.observe(step, self.source, jobs, emit)
-        })
+        })?;
+        if self.speech.archive.has_transcript() {
+            publish_lines(
+                self.speech.transcript.pause()?,
+                self.source,
+                emit,
+                &mut self.speech.archive,
+            )?;
+        }
+        self.speech.archive.finish(at)
     }
 }
 
-fn publish_lines(updates: Vec<Update>, source: Source, emit: Emit<'_>) {
+fn publish_lines(
+    updates: Vec<Update>,
+    source: Source,
+    emit: Emit<'_>,
+    archive: &mut archive::TrackArchive,
+) -> Result<()> {
     for update in updates {
+        if update.final_text {
+            archive.write_line(&update.text)?;
+        }
         emit(Event::Line {
             source: source_id(source),
             id: update.id,
@@ -198,6 +224,7 @@ fn publish_lines(updates: Vec<Update>, source: Source, emit: Emit<'_>) {
             final_text: update.final_text,
         });
     }
+    Ok(())
 }
 
 impl TrackSpeech<'_> {
@@ -206,7 +233,7 @@ impl TrackSpeech<'_> {
             .last_sample
             .is_some_and(|last| at.saturating_sub(last) >= PAUSE)
         {
-            publish_lines(self.transcript.pause()?, source, emit);
+            publish_lines(self.transcript.pause()?, source, emit, &mut self.archive)?;
             if let Some(manual) = &mut self.manual {
                 manual.pause()?;
             }
@@ -227,7 +254,12 @@ impl TrackSpeech<'_> {
                 for group in samples.chunk_by(|a, b| b.at.saturating_sub(a.at) < PAUSE) {
                     self.pause_before(group[0].at, source, emit)?;
                     let block: Vec<_> = group.iter().map(|s| s.value).collect();
-                    publish_lines(self.transcript.push(&block)?, source, emit);
+                    publish_lines(
+                        self.transcript.push(&block)?,
+                        source,
+                        emit,
+                        &mut self.archive,
+                    )?;
                     if let Some(manual) = &mut self.manual {
                         let updates = manual.transcript.push(&block)?;
                         manual.collect(updates);
@@ -254,7 +286,12 @@ impl TrackSpeech<'_> {
                     emit(selection_event(source, mark, String::new()));
                     return Ok(());
                 };
-                match jobs.try_send(Job { mark, source, clip }) {
+                match jobs.try_send(Job {
+                    queued: Instant::now(),
+                    mark,
+                    source,
+                    clip,
+                }) {
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Full(_)) => emit(Event::Notice {
                         message: format!(
@@ -329,6 +366,13 @@ pub(super) fn run(config: &Config, model: &Path, stop: &super::Stop, emit: Emit<
     if stop.requested() {
         return Ok(());
     }
+    let archive_dir = archive::create_directory(config)
+        .map_err(|e| format!("Не удалось создать папку записи. {e}"))?;
+    if let Some(dir) = &archive_dir {
+        emit(Event::Notice {
+            message: format!("Папка записи: {}", dir.path.display()),
+        });
+    }
     let origin = from_100ns(now_100ns()?);
     let window = Duration::from_secs(config.lookback);
     let mut sources = vec![(Source::System, config.output.as_str())];
@@ -369,6 +413,9 @@ pub(super) fn run(config: &Config, model: &Path, stop: &super::Stop, emit: Emit<
             let mut running_since = None;
             loop {
                 if stop.abort.load(Ordering::Acquire) {
+                    for track in tracks {
+                        track.speech.archive.close()?;
+                    }
                     break;
                 }
                 if let Ok(error) = errors.try_recv() {
@@ -377,14 +424,24 @@ pub(super) fn run(config: &Config, model: &Path, stop: &super::Stop, emit: Emit<
                 let mut ended = false;
                 match rx.recv_timeout(Duration::from_millis(8)) {
                     Ok((source, Audio::Ready(rate, channels))) => {
-                        tracks.push(Track::new(&asr, source, rate, channels, window).map_err(
-                            |e| {
+                        let mut track =
+                            Track::new(&asr, source, rate, channels, window).map_err(|e| {
                                 format!(
                                     "{}: {e}. Выберите другой формат или устройство.",
                                     source.label()
                                 )
-                            },
-                        )?);
+                            })?;
+                        if let Some(dir) = &archive_dir {
+                            track.speech.archive = archive::TrackArchive::open(
+                                dir,
+                                source,
+                                rate,
+                                channels,
+                                config.save_audio,
+                                config.save_transcript,
+                            )?;
+                        }
+                        tracks.push(track);
                         if tracks.len() == sources.len() {
                             running_since = Some(from_100ns(now_100ns()?));
                             emit(Event::Status {
@@ -403,12 +460,13 @@ pub(super) fn run(config: &Config, model: &Path, stop: &super::Stop, emit: Emit<
                             .find(|t| t.source == source)
                             .ok_or("Пакет до открытия устройства")?;
                         match audio {
-                            Audio::Packet(at, pos, samples) => track
-                                .selection
-                                .packet(at.saturating_sub(origin), pos, &samples)
-                                .map_err(|e| {
+                            Audio::Packet(at, pos, samples) => {
+                                let start = at.saturating_sub(origin);
+                                track.selection.packet(start, pos, &samples).map_err(|e| {
                                     format!("{}: {e}. Проверьте формат устройства.", source.label())
-                                })?,
+                                })?;
+                                track.speech.archive.write_audio(start, &samples)?;
+                            }
                             Audio::Idle(at) => {
                                 let before = at.saturating_sub(origin);
                                 track.selection.idle(before).map_err(|e| {
@@ -463,4 +521,103 @@ pub(super) fn run(config: &Config, model: &Path, stop: &super::Stop, emit: Emit<
             .map_err(|_| "Поток выделений завершился с ошибкой")?;
         result
     })
+}
+
+#[cfg(all(test, feature = "wav-fixture"))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    #[ignore = "requires local T-one and its 0.wav; no audio devices or hotkeys"]
+    fn manual_stream_selects_a_tail_and_a_head_across_a_gap_then_closes_on_stop() {
+        let model = std::env::var_os("MEETYAI_TEST_MODEL").unwrap();
+        let path = Path::new(&model);
+        let asr = recognizer(path).unwrap();
+        let samples: Vec<_> = hound::WavReader::open(path.join("0.wav"))
+            .unwrap()
+            .samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.0)
+            .collect();
+        let mut track = Track::new(&asr, Source::System, 8000, 1, Duration::from_secs(20)).unwrap();
+        let mark = Mark {
+            id: 1,
+            start: Duration::from_micros(4_000_187),
+            end: Duration::from_micros(12_705_063),
+        };
+        track
+            .selection
+            .command(mark.start, MarkCommand::OpenManual)
+            .unwrap();
+        track
+            .selection
+            .command(mark.end, MarkCommand::CloseManual(mark))
+            .unwrap();
+        let (jobs, _receiver) = mpsc::sync_channel(1);
+        let selections = Mutex::new(Vec::new());
+        let emit = |event| {
+            if let Event::Selection {
+                source,
+                start_ms,
+                end_ms,
+                text,
+                ..
+            } = event
+            {
+                selections
+                    .lock()
+                    .unwrap()
+                    .push((source, start_ms, end_ms, text));
+            }
+        };
+        for (offset, input) in [(0, samples.as_slice()), (80_000, &samples[..21_760])] {
+            for (index, block) in input.chunks(320).enumerate() {
+                let position = offset + index as u64 * 320;
+                let at = Duration::from_micros(position * 125);
+                track.selection.packet(at, position, block).unwrap();
+                track
+                    .advance(at + Duration::from_millis(40), &jobs, &emit)
+                    .unwrap();
+            }
+            if offset == 0 {
+                let idle = Duration::from_secs(9);
+                track.selection.idle(idle).unwrap();
+                track.idle = Some(idle);
+                track.advance(idle, &jobs, &emit).unwrap();
+            }
+        }
+        assert!(selections.lock().unwrap().is_empty());
+        track
+            .finish(Duration::from_millis(12_720), &jobs, &emit)
+            .unwrap();
+        let selections = selections.into_inner().unwrap();
+        let [(source, start, end, text)] = selections.as_slice() else {
+            panic!("expected one selection")
+        };
+        assert_eq!((*source, *start, *end), ("system", 4000, 12705));
+        println!("{source} F10 {start}..{end} ms: {text}");
+        let (tail, head) = text.split_once("жду").expect(text);
+        assert!(!tail.contains("сейчас"), "{text}");
+        assert!(head.contains("сейчас") && !head.contains("жду"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod capture_end_tests {
+    use super::*;
+
+    #[test]
+    fn failed_final_read_is_reported_even_if_stop_was_requested() {
+        let (packets, audio) = mpsc::channel::<Audio>();
+        let (failures, errors) = mpsc::channel::<String>();
+        failures
+            .send("Системный звук: ошибка чтения".into())
+            .unwrap();
+        drop(packets);
+        assert!(audio.recv().is_err());
+        let error = capture_disconnected(true, errors.try_recv().ok()).unwrap_err();
+        assert!(error.to_string().contains("ошибка чтения"));
+        assert!(capture_disconnected(true, None).is_ok());
+        assert!(capture_disconnected(false, None).is_err());
+    }
 }

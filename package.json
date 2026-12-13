@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
+    "test:ui": "playwright test --config frontend/playwright.config.ts",
     "desktop": "tauri dev",
     "desktop:build": "tauri build --no-bundle"
   },
@@ -16,6 +17,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.0",
     "@tauri-apps/cli": "2.13.0",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",

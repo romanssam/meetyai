@@ -1,21 +1,34 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use meetyai::device::Source;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
+mod archive;
+mod codex;
 mod input;
+mod mcp;
+mod meetings;
+mod metrics;
+mod program;
 mod session;
+mod settings;
 
 #[derive(Deserialize)]
 pub(crate) struct Config {
+    #[serde(rename = "meetingKey")]
+    meeting_key: Option<String>,
     output: String,
     microphone: Option<String>,
     lookback: u64,
     model: String,
+    #[serde(default, rename = "saveAudio")]
+    save_audio: bool,
+    #[serde(default, rename = "saveTranscript")]
+    save_transcript: bool,
 }
 
 impl Config {
@@ -145,6 +158,7 @@ async fn devices(sessions: tauri::State<'_, Sessions>) -> Result<PageDevices, St
 struct Stop {
     cutoff: AtomicU64,
     abort: AtomicBool,
+    completed: OnceLock<Result<(), String>>,
 }
 
 impl Default for Stop {
@@ -152,6 +166,7 @@ impl Default for Stop {
         Self {
             cutoff: AtomicU64::new(u64::MAX),
             abort: AtomicBool::new(false),
+            completed: OnceLock::new(),
         }
     }
 }
@@ -186,30 +201,39 @@ impl Stop {
 }
 
 struct Active {
+    attempt: String,
+    meeting_key: Option<String>,
     stop: Arc<Stop>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Result<(), String>>>,
 }
 
 #[derive(Default)]
 struct Page {
     id: u64,
     active: Option<Active>,
+    deleting: Option<String>,
 }
 
 impl Page {
+    fn busy(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| !s.thread.as_ref().is_some_and(JoinHandle::is_finished))
+    }
+
     fn start(
         &mut self,
         id: u64,
+        meeting_key: Option<&str>,
         open: impl FnOnce() -> Result<Active, String>,
     ) -> Result<(), String> {
         if self.id != id {
             return Err("Страница обновилась. Выберите устройства в открытом окне.".into());
         }
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|s| !s.thread.as_ref().is_some_and(JoinHandle::is_finished))
-        {
+        if meeting_key.is_some() && self.deleting.as_deref() == meeting_key {
+            return Err("Встреча удаляется.".into());
+        }
+        if self.busy() {
             return Err("Захват уже запущен.".into());
         }
         self.active = Some(open()?);
@@ -220,7 +244,23 @@ impl Page {
 #[derive(Default)]
 struct Sessions(Mutex<Page>);
 
+struct Deleting<'a> {
+    page: &'a Mutex<Page>,
+}
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut page) = self.page.lock() {
+            page.deleting = None;
+        }
+    }
+}
+
 impl Sessions {
+    pub(crate) fn busy(&self) -> bool {
+        self.0.lock().map(|page| page.busy()).unwrap_or(true)
+    }
+
     fn page_unloaded(&self) {
         if let Ok(mut page) = self.0.lock() {
             page.id = page.id.wrapping_add(1);
@@ -230,21 +270,51 @@ impl Sessions {
         }
     }
 
-    fn stop(&self, expected_page: Option<u64>) -> Result<(), String> {
+    fn stop(&self, expected: Option<(u64, &str)>) -> Result<(), String> {
+        self.stop_matching(expected, None)
+    }
+
+    fn begin_delete(&self, key: &str) -> Result<Deleting<'_>, String> {
+        {
+            let mut page = self.0.lock().map_err(|_| "Сеанс недоступен")?;
+            if page.deleting.is_some() {
+                return Err("Дождитесь удаления предыдущей встречи.".into());
+            }
+            page.deleting = Some(key.to_owned());
+        }
+        let deleting = Deleting { page: &self.0 };
+        self.stop_matching(None, Some(key))?;
+        Ok(deleting)
+    }
+
+    fn stop_matching(
+        &self,
+        expected: Option<(u64, &str)>,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
         let mut guard = self.0.lock().map_err(|_| "Сеанс недоступен")?;
-        if expected_page.is_some_and(|id| id != guard.id) {
+        if expected.is_some_and(|(id, _)| id != guard.id) {
             return Ok(());
         }
         let Some(active) = guard.active.as_mut() else {
             return Ok(());
         };
-        active.stop.request(expected_page.is_none());
-        let Some(thread) = active.thread.take() else {
+        if expected.is_some_and(|(_, attempt)| attempt != active.attempt)
+            || (owner.is_some() && active.meeting_key.as_deref() != owner)
+        {
             return Ok(());
-        };
+        }
+        active.stop.request(expected.is_none());
         let signal = Arc::clone(&active.stop);
+        let thread = active.thread.take();
         drop(guard);
-        let result = thread.join();
+        let Some(thread) = thread else {
+            return signal.completed.wait().clone();
+        };
+        let result = thread
+            .join()
+            .unwrap_or_else(|_| Err("Поток захвата завершился с ошибкой".into()));
+        let _ = signal.completed.set(result.clone());
         let mut guard = self.0.lock().map_err(|_| "Сеанс недоступен")?;
         if guard
             .active
@@ -253,23 +323,34 @@ impl Sessions {
         {
             guard.active = None;
         }
-        result.map_err(|_| "Поток захвата завершился с ошибкой".into())
+        result
     }
 }
 #[tauri::command]
 async fn start_session(
     page_id: u64,
+    attempt: String,
     config: Config,
     on_event: Channel<Event>,
     sessions: tauri::State<'_, Sessions>,
 ) -> Result<(), String> {
     config.validate()?;
+    if attempt.trim().is_empty() || attempt.len() > 128 {
+        return Err("Неверный идентификатор захвата.".into());
+    }
     let model = config.model_dir()?;
+    let owner = config.meeting_key.clone();
     sessions
         .0
         .lock()
         .map_err(|_| "Сеанс недоступен")?
-        .start(page_id, move || {
+        .start(page_id, owner.as_deref(), move || {
+            let meeting_key = config.meeting_key.clone();
+            if let Some(key) = &meeting_key {
+                meetings::database()?
+                    .validate_recording_owner(key)
+                    .map_err(|_| "Встреча недоступна.")?;
+            }
             let stop = Arc::new(Stop::default());
             let signal = Arc::clone(&stop);
             let thread = std::thread::Builder::new()
@@ -284,8 +365,9 @@ async fn start_session(
                             signal.request(true);
                         }
                     };
-                    let result = session::run(&config, &model, &signal, &send);
-                    let terminal = match result {
+                    let result = session::run(&config, &model, &signal, &send)
+                        .map_err(|error| error.to_string());
+                    let terminal = match &result {
                         Ok(()) => Event::Status {
                             state: "stopped",
                             message: "Захват остановлен".into(),
@@ -296,9 +378,12 @@ async fn start_session(
                         },
                     };
                     let _ = on_event.send(terminal);
+                    result
                 })
                 .map_err(|e| e.to_string())?;
             Ok(Active {
+                attempt,
+                meeting_key,
                 stop,
                 thread: Some(thread),
             })
@@ -306,11 +391,13 @@ async fn start_session(
 }
 
 #[tauri::command]
-async fn stop_session(page_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+async fn stop_session(page_id: u64, attempt: String, app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
-    tauri::async_runtime::spawn_blocking(move || app.state::<Sessions>().stop(Some(page_id)))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Sessions>().stop(Some((page_id, &attempt)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn activate_main_window(window: tauri::WebviewWindow) -> tauri::Result<()> {
@@ -332,21 +419,211 @@ pub fn run() {
             }
         }))
         .manage(Sessions::default())
+        .manage(meetings::Chat::default())
+        .setup(|_| {
+            codex::warm_up();
+            settings::restore_permissions();
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             devices,
             start_session,
-            stop_session
+            stop_session,
+            settings::get_settings,
+            settings::save_settings,
+            settings::check_codex,
+            settings::login_codex,
+            settings::inspect_agent,
+            settings::check_agent,
+            settings::inspect_mcp,
+            settings::check_mcp,
+            meetings::library,
+            meetings::open_meeting,
+            meetings::create_meeting,
+            meetings::save_group,
+            meetings::delete_group,
+            meetings::move_meeting,
+            meetings::unlink_meeting,
+            meetings::delete_meeting,
+            meetings::retry_cleanup,
+            meetings::check_paste,
+            meetings::save_context,
+            meetings::save_meeting,
+            meetings::open_evidence,
+            meetings::ask,
+            meetings::cancel_answer
         ])
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 webview.state::<Sessions>().page_unloaded();
+                webview.state::<meetings::Chat>().interrupt(None);
             }
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<meetings::Chat>().interrupt(None);
+                codex::shutdown();
                 let _ = window.state::<Sessions>().stop(None);
             }
         })
         .run(tauri::generate_context!())
         .expect("Не удалось открыть окно MeetyAI");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_presses_before_stop_can_complete_a_selection() {
+        let stop = Stop::default();
+        assert!(stop.accepts_key(7));
+        stop.request(false);
+        let boundary = stop.cutoff.load(Ordering::Acquire);
+        assert!(stop.requested());
+        assert!(stop.accepts_key(boundary - 1));
+        assert!(!stop.accepts_key(boundary));
+        assert!(!stop.accepts_key(boundary + 1));
+        stop.request(true);
+        assert_eq!(stop.cutoff.load(Ordering::Acquire), boundary);
+    }
+
+    #[test]
+    fn navigation_cancels_capture_and_pending_decoding() {
+        let stop = Arc::new(Stop::default());
+        let sessions = Sessions(Mutex::new(Page {
+            id: 1,
+            deleting: None,
+            active: Some(Active {
+                attempt: "1".into(),
+                meeting_key: None,
+                stop: Arc::clone(&stop),
+                thread: None,
+            }),
+        }));
+        sessions.page_unloaded();
+        assert!(stop.abort.load(Ordering::Acquire) && stop.requested());
+    }
+
+    #[test]
+    fn stale_stop_does_not_interrupt_another_attempt_on_the_same_page() {
+        let stop = Arc::new(Stop::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sessions = Sessions::default();
+        sessions.0.lock().unwrap().active = Some(Active {
+            attempt: "new".into(),
+            meeting_key: Some("B".into()),
+            stop: Arc::clone(&stop),
+            thread: Some(std::thread::spawn(move || {
+                rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                Ok(())
+            })),
+        });
+        sessions.stop(Some((0, "old"))).unwrap();
+        sessions.stop(Some((1, "new"))).unwrap();
+        assert!(sessions.busy());
+        assert!(!stop.requested());
+        tx.send(()).unwrap();
+        sessions.stop(Some((0, "new"))).unwrap();
+        assert!(stop.requested());
+        assert!(!sessions.busy());
+    }
+
+    #[test]
+    fn simultaneous_stops_both_wait_for_capture_to_finish() {
+        let stop = Arc::new(Stop::default());
+        let (release, wait) = std::sync::mpsc::channel();
+        let sessions = Sessions::default();
+        sessions.0.lock().unwrap().active = Some(Active {
+            attempt: "1".into(),
+            meeting_key: Some("A".into()),
+            stop: Arc::clone(&stop),
+            thread: Some(std::thread::spawn(move || {
+                wait.recv().unwrap();
+                Ok(())
+            })),
+        });
+        let (sent, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| sessions.stop(Some((0, "1"))));
+            while !stop.requested() {
+                std::thread::yield_now();
+            }
+            let second = scope.spawn(|| {
+                let result = sessions.begin_delete("A").map(|_| ());
+                sent.send(()).unwrap();
+                result
+            });
+            let early = done.recv_timeout(std::time::Duration::from_millis(100));
+            release.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+            assert!(early.is_err());
+        });
+    }
+
+    #[test]
+    fn deletion_excludes_restarts_but_never_interrupts_other_or_offline_capture() {
+        for key in [Some("other"), None] {
+            let sessions = Sessions::default();
+            let stop = Arc::new(Stop::default());
+            sessions.0.lock().unwrap().active = Some(Active {
+                attempt: "1".into(),
+                meeting_key: key.map(String::from),
+                stop: Arc::clone(&stop),
+                thread: Some(std::thread::spawn(|| Ok(()))),
+            });
+            let deleting = sessions.begin_delete("A").unwrap();
+            let error = sessions
+                .0
+                .lock()
+                .unwrap()
+                .start(0, Some("A"), || panic!())
+                .unwrap_err();
+            assert!(error.contains("удаляется"));
+            assert!(!stop.requested());
+            assert!(sessions.begin_delete("A").is_err());
+            drop(deleting);
+            sessions.stop(None).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_capture_close_does_not_confirm_deletion_or_block_retry() {
+        let sessions = Sessions::default();
+        sessions.0.lock().unwrap().active = Some(Active {
+            attempt: "1".into(),
+            meeting_key: Some("A".into()),
+            stop: Arc::new(Stop::default()),
+            thread: Some(std::thread::spawn(|| Err("Ошибка закрытия".into()))),
+        });
+        assert!(sessions.begin_delete("A").is_err());
+        assert!(sessions.begin_delete("A").is_ok());
+    }
+
+    #[test]
+    fn pending_start_from_unloaded_page_cannot_open_a_source() {
+        let sessions = Sessions::default();
+        let previous_page = sessions.0.lock().unwrap().id;
+        sessions.page_unloaded();
+        let error = sessions
+            .0
+            .lock()
+            .unwrap()
+            .start(previous_page, None, || {
+                panic!("Неожиданное открытие устройства")
+            })
+            .unwrap_err();
+        assert!(error.contains("Страница обновилась"));
+    }
+
+    #[test]
+    fn microphone_enumeration_error_keeps_available_outputs() {
+        let devices = list_sources(|src| match src {
+            Source::System => Ok(vec![("out".into(), "Headphones".into())]),
+            Source::Microphone => Err("Доступ запрещён".into()),
+        });
+        assert_eq!(devices.outputs[0].id, "out");
+        assert!(devices.inputs.is_empty());
+        assert!(devices.warnings[0].contains("Микрофон"));
+    }
 }

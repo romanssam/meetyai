@@ -181,3 +181,66 @@ pub fn decode_clip(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires local T-one and its 0.wav; no audio devices"]
+    fn real_wav_updates_during_speech_then_new_id_after_silence() {
+        let model = std::env::var_os("MEETYAI_TEST_MODEL").unwrap();
+        let path = Path::new(&model);
+        let asr = recognizer(path).unwrap();
+        let input: Vec<f32> = hound::WavReader::open(path.join("0.wav"))
+            .unwrap()
+            .samples::<i16>()
+            .map(|sample| f32::from(sample.unwrap()) / 32768.0)
+            .collect();
+        let mut transcript = Transcript::new(&asr);
+        let silence = vec![0.0; crate::SAMPLE_RATE as usize * 3];
+        assert!(transcript.push(&silence).unwrap().is_empty());
+
+        let mut previous_id = 0;
+        for pass in 1..=2 {
+            let mut partial = None;
+            let mut finals = Vec::new();
+            for (index, packet) in input.chunks(319).enumerate() {
+                let sent = ((index + 1) * 319).min(input.len());
+                for update in transcript.push(packet).unwrap() {
+                    println!("pass={pass} samples={sent} {update:?}");
+                    if update.final_text {
+                        finals.push(update);
+                    } else if sent < input.len() / 2 && partial.is_none() {
+                        partial = Some(update);
+                    }
+                }
+            }
+            for update in transcript.push(&silence).unwrap() {
+                println!("pass={pass} trailing silence {update:?}");
+                if update.final_text {
+                    finals.push(update);
+                }
+            }
+            let partial = partial.expect("partial during the first half of the speech");
+            assert!(partial.id > previous_id);
+            let same_row = finals.iter().find(|u| u.id == partial.id).unwrap();
+            assert!(same_row.text.len() > partial.text.len());
+            assert!(same_row.text.to_lowercase().contains("сейчас"));
+            assert!(finals.last().unwrap().text.to_lowercase().contains("жду"));
+            previous_id = finals.last().unwrap().id;
+        }
+        assert!(transcript.pause().unwrap().is_empty());
+        assert!(transcript.pause().unwrap().is_empty());
+
+        let mut after_gap = Transcript::new(&asr);
+        let partials = after_gap.push(&input[..input.len() / 2]).unwrap();
+        let last_partial = partials.last().unwrap();
+        assert!(!last_partial.final_text);
+        let closed = after_gap.pause().unwrap();
+        let final_update = closed.last().unwrap();
+        assert!(final_update.final_text);
+        assert_eq!(final_update.id, last_partial.id);
+        assert!(after_gap.pause().unwrap().is_empty());
+    }
+}

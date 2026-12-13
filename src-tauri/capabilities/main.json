@@ -1,5 +1,5 @@
 {
   "identifier": "main-window",
   "windows": ["main"],
-  "permissions": ["allow-capture-controls"]
+  "permissions": ["allow-capture-controls", "allow-meetings", "allow-settings", "core:window:allow-close", "core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy"]
 }

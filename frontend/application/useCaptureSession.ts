@@ -8,13 +8,16 @@ import type { CaptureGateway } from "./CaptureGateway";
 
 const noDevices: Devices = { outputs: [], inputs: [] };
 
-export function useCaptureSession(gateway: CaptureGateway) {
+export function useCaptureSession(gateway: CaptureGateway, meetingKey?: string, defaults = initialConfiguration) {
   const [session, dispatch] = useReducer(updateSession, emptySession);
-  const [configuration, setConfiguration] = useState(initialConfiguration);
+  const [configuration, setConfiguration] = useState(defaults);
   const [devices, setDevices] = useState({ ...noDevices, loading: true, error: "" });
   const deviceRequest = useRef(0);
   const connection = useMemo(() => new CaptureConnection(gateway, dispatch), [gateway]);
   const busy = captureInProgress(session.phase);
+  useEffect(() => {
+    if (!connection.active) setConfiguration(defaults);
+  }, [defaults, connection]);
 
   const refreshDevices = useCallback(async () => {
     if (connection.active) return;
@@ -53,7 +56,9 @@ export function useCaptureSession(gateway: CaptureGateway) {
     setModel: (model: string) => configure({ model }),
     setLookback: (lookback: Lookback) => configure({ lookback }),
     setMicrophoneEnabled: (microphoneEnabled: boolean) => configure({ microphoneEnabled }),
-    start: async () => { if (canStart && request) await connection.start(request); },
+    setSaveAudio: (saveAudio: boolean) => configure({ saveAudio }),
+    setSaveTranscript: (saveTranscript: boolean) => configure({ saveTranscript }),
+    start: async () => { if (canStart && request) await connection.start({ ...request, meetingKey }); },
     stop: () => connection.stop(),
   };
 }

@@ -10,6 +10,6 @@ export const tauriCapture: CaptureGateway = {
     pageId = current;
     return devices;
   },
-  start: (config, receive) => invoke<void>("start_session", { config, pageId, onEvent: new Channel<CaptureEvent>(receive) }),
-  stop: () => invoke<void>("stop_session", { pageId }),
+  start: (config, receive, attempt) => invoke<void>("start_session", { config, pageId, attempt, onEvent: new Channel<CaptureEvent>(receive) }),
+  stop: attempt => invoke<void>("stop_session", { pageId, attempt }),
 };

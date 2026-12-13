@@ -13,11 +13,37 @@ npm ci
 npm run desktop
 ```
 
-The command opens the native MeetyAI window. Launching the executable again brings the existing window to the foreground and restores it if minimized. The current session stays open. Select the headphones or speakers used by the call, then choose **Начать**. The microphone starts off. To include it, enable it and choose its input before starting. The local T-one model directory can be set in the window, through `MEETYAI_MODEL_DIR`, or by placing `model.onnx` and `tokens.txt` in a `model` folder next to the executable.
+The command opens the native MeetyAI window. Launching the executable again brings the existing window to the foreground and restores it if minimized. The current session stays open.
 
-The transcript shows separate live hypotheses for system audio and microphone input. Pauses finish a line. **Ctrl+Alt+F10** opens or closes a manual interval. **Ctrl+Alt+F9** selects the previous 20 or 30 seconds of available audio. Both shortcuts are global during capture. Selected text appears separately. Stop leaves the transcript readable. Starting another session or closing the window clears it. Audio and transcripts stay in memory.
+Choose **Новая встреча**, enter a name, and pick one source of context. **Текст** accepts an optional description or an explicitly inserted template. Leave it blank for an independent conversation. **Чат** lets you search for one earlier meeting. The link is one-way. Open a citation to read the original note or message and return to the current chat. **Снять связь** withdraws access to the linked conversation and dependent answers. **Где искать материалы** separately controls project sources. Choosing the same collection or group never grants access to another chat.
+
+Groups in the sidebar can be renamed, collapsed and removed. Removing a group keeps its meetings. **Удалить чат** stops the selected session, removes its local chat data and schedules cleanup of verified recording files. The app keeps files it cannot verify and reports incomplete cleanup. Use **Повторить очистку** to retry pending files. The local database is `%LOCALAPPDATA%\meetyai\knowledge\accountingsystemfrontend\knowledge.sqlite3`. Back up older databases before migrating. Older MCP replies without verifiable connection identities are hidden.
+
+Open **Настройки** at the bottom of the sidebar. Changes apply after **Сохранить**. The settings are local to this workspace.
+
+- **Codex** checks the installed App Server, sign-in state, models and reasoning levels. Choose a model and a supported level, or keep automatic selection. A public summary appears in **Ход работы** only when provided. The app uses a fresh ephemeral thread per request. It sends the question, authorized context, relevant excerpts and limited history to the agent. The local `search_knowledge` step queries the authorized collection before generation. Additional searches can be requested by Codex.
+- **Агенты** connects an installed Claude Code executable or a compatible Windows executable that accepts UTF-8 through standard input and returns plain text through standard output. Check the path, arguments and test response before selecting the agent. Claude Code requires non-interactive mode with tools and session persistence disabled. External model choice and data retention depend on the provider. A successful test cannot prove process isolation.
+- **MCP-серверы** lists configured Codex servers and supports local standard I/O and remote HTTPS connections. Check the connection, enable it and select individual read tools. Only simple object schemas with scalar fields are supported. Use the selector next to the question for a manual call. Re-enter arguments on retry. The special automatic `project_handbook.handbook_project` publication check requires the configured Codex registration and access to `handbook/project`. Custom servers must be verified again after restart to restore dependent replies. Changing or disabling a connection invalidates previous access.
+- **Звук** saves device, selection length, model directory and file preferences for the next capture. Changing settings never starts recording.
+
+Only connect trusted programs and servers. Local executables run with the current user's permissions and may contact third parties. Tool annotations cannot guarantee read-only behavior. Never put credentials in addresses or arguments. Use the name of a dedicated `MEETYAI_MCP_` environment variable for a new integration. HTTPS uses its value as a bearer token. A local server receives the named variable. MeetyAI leaves the global Codex profile untouched.
+
+For transcription, open **Расшифровка**. Select the headphones or speakers used by the call, then choose **Начать**. The microphone starts off. To include it, enable it and choose its input before starting. The local T-one model directory can be set in the window, through `MEETYAI_MODEL_DIR`, or by placing `model.onnx` and `tokens.txt` in a `model` folder next to the executable.
+
+The transcript shows separate live hypotheses for system audio and microphone input. Pauses finish a line. **Ctrl+Alt+F10** opens or closes a manual interval. **Ctrl+Alt+F9** selects the previous 20 or 30 seconds of available audio. Both shortcuts are global during capture. Choose **В чат** to submit a selected excerpt as text and retain its time range. Stop leaves the transcript readable. Starting another session or closing the window clears it. Audio and full transcripts stay in memory by default. Enable either archive option before capture to save WAV or text files under `%LOCALAPPDATA%\meetyai\recordings`.
 
 For a standalone build, run `npm run desktop:build`. Open `target/release/meetyai-desktop.exe` with the sherpa-onnx and ONNX Runtime DLLs from the build beside it. The desktop capture continues until stopped. The time limit documented below applies to the CLI.
+
+### Test without recording audio
+
+Run `npm run test:ui` for the device-free browser checks (Microsoft Edge on Windows). To exercise the native window with local speech, use the dedicated WAV build. Both source lists in this build contain only test inputs. It reads the official 8 kHz mono PCM16 sample directly, repeats it with a pause, and never opens a physical audio stream.
+
+```powershell
+$env:MEETYAI_MODEL_DIR = Read-Host 'T-one model directory'
+$env:MEETYAI_TEST_WAV = Join-Path $env:MEETYAI_MODEL_DIR '0.wav'
+npm run build
+cargo run --locked -p meetyai-desktop --features wav-fixture
+```
 
 ## Build
 

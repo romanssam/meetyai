@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "label": "main", "title": "MeetyAI", "width": 1080, "height": 760, "minWidth": 600, "minHeight": 540 }],
+    "windows": [{ "label": "main", "title": "MeetyAI", "width": 1240, "height": 800, "minWidth": 600, "minHeight": 540 }],
     "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": false }
