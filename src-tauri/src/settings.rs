@@ -244,6 +244,16 @@ impl Server {
         fields
     }
 
+    fn check_name(&self, servers: &[Server]) -> Result<()> {
+        if servers.iter().any(|other| {
+            (self.kind == "codex") != (other.kind == "codex")
+                && self.name.eq_ignore_ascii_case(&other.name)
+        }) {
+            return Err("Имя уже используется другим сервером MCP.".into());
+        }
+        Ok(())
+    }
+
     fn reserve_secret(&self, settings: &Settings) -> Result<()> {
         if self.secret_env.is_empty() {
             return Ok(());
@@ -468,6 +478,18 @@ impl Settings {
         if old.revision != self.revision {
             return Err("Настройки изменились. Откройте их ещё раз.".into());
         }
+        for server in self.servers.iter().filter(|s| s.kind != "codex") {
+            if !server.enabled
+                && old
+                    .servers
+                    .iter()
+                    .any(|s| s.key == server.key && s.receipt() == server.receipt())
+            {
+                continue;
+            }
+            server.check_name(&old.servers)?;
+            server.check_name(&self.servers)?;
+        }
         let checked = CHECKED.lock().map_err(|_| CHANGED)?.clone();
         for agent in &self.agents {
             if !old.agents.contains(agent) {
@@ -527,6 +549,98 @@ impl Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scoped_codex_names_are_reserved_in_saved_settings_and_in_either_draft_order() {
+        let _serial = PERMISSIONS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = KnowledgeBase::open(dir.path().join("db"), "qa").unwrap();
+        let profile = Server {
+            key: "codex-Docs".into(),
+            name: "Docs".into(),
+            kind: "codex".into(),
+            environment_id: Some("origin".into()),
+            ..Default::default()
+        };
+        let https = Server {
+            key: "custom".into(),
+            name: "docs".into(),
+            kind: "https".into(),
+            url: "https://example.invalid/mcp".into(),
+            ..Default::default()
+        };
+        remember(profile.receipt()).unwrap();
+        for custom in [
+            https.clone(),
+            Server {
+                key: "custom".into(),
+                name: "docs".into(),
+                kind: "stdio".into(),
+                path: r"C:\qa\server.exe".into(),
+                ..Default::default()
+            },
+        ] {
+            remember(custom.receipt()).unwrap();
+            for servers in [
+                vec![profile.clone(), custom.clone()],
+                vec![custom.clone(), profile.clone()],
+            ] {
+                let mut draft = Settings {
+                    servers,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    draft.save(&db, &Settings::default()).unwrap_err(),
+                    "Имя уже используется другим сервером MCP."
+                );
+            }
+        }
+        let mut saved = Settings {
+            servers: vec![profile],
+            ..Default::default()
+        };
+        saved.save(&db, &Settings::default()).unwrap();
+        let mut draft = saved.clone();
+        draft.servers = vec![https];
+        assert_eq!(
+            draft.save(&db, &saved).unwrap_err(),
+            "Имя уже используется другим сервером MCP."
+        );
+        draft.servers[0].name = "other".into();
+        draft.servers[0].enabled = true;
+        draft.servers[0].tools.push(Tool {
+            name: "lookup".into(),
+            input_schema: json!({"type":"object","properties":{}}),
+        });
+        remember(draft.servers[0].receipt()).unwrap();
+        draft.servers.extend(saved.servers.clone());
+        draft.save(&db, &saved).unwrap();
+        let mut edited = load(&db).unwrap();
+        edited.servers[0].enabled = false;
+        edited.save(&db, &draft).unwrap();
+        assert!(!load(&db).unwrap().servers[0].enabled);
+        let mut legacy = draft;
+        legacy.servers[0].name = "docs".into();
+        legacy.servers[0].allowed_tools = vec!["lookup".into()];
+        let grant = legacy.servers[0].grant("lookup").unwrap();
+        db.save_settings(
+            edited.revision,
+            &json!(legacy),
+            std::slice::from_ref(&grant),
+        )
+        .unwrap();
+        mark_verified(&grant.server_key, vec![grant.clone()]).unwrap();
+        let saved = load(&db).unwrap();
+        let mut disabled = saved.clone();
+        disabled.servers[0].enabled = false;
+        disabled.save(&db, &saved).unwrap();
+        assert!(!VERIFIED.lock().unwrap().contains(&grant));
+        let saved = load(&db).unwrap();
+        assert!(!saved.servers[0].enabled);
+        let mut enabled = saved.clone();
+        enabled.servers[0].enabled = true;
+        assert!(enabled.save(&db, &saved).is_err());
+    }
 
     #[test]
     fn changing_audio_checks_edited_fields_only() {

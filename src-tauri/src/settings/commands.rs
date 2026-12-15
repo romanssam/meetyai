@@ -179,16 +179,13 @@ pub(crate) async fn check_mcp(
             confirmed_values.as_deref().unwrap_or_default(),
         )?;
         let old = load(&db)?;
+        server.check_name(&old.servers)?;
         if let Some(prev) = old.servers.iter().find(|s| s.key == server.key) {
             revoke(prev)?;
         }
         if server.kind != "codex" {
-            if inspect_codex(&db).is_ok_and(|info| {
-                info.servers
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(&server.name))
-            }) {
-                return Err("Имя уже используется сервером Codex.".into());
+            if let Ok(info) = inspect_codex(&db) {
+                server.check_name(&info.servers)?;
             }
             let fingerprint = mcp::fingerprint(&server)?;
             if server.kind == "stdio" && server.fingerprint != fingerprint {
