@@ -1,7 +1,7 @@
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
-use super::{Hit, KnowledgeBase, Result, read_hit};
+use super::{Hit, KnowledgeBase, Preparation, Result, Timing, read_hit};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectContext {
@@ -35,6 +35,10 @@ pub struct MeetingEntry {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingCard {
+    #[serde(flatten)]
+    pub timing: Timing,
+    pub preparation: Preparation,
+    pub call_url: Option<String>,
     pub key: String,
     pub name: String,
     pub goal: String,
@@ -60,6 +64,8 @@ pub struct ContextSummary {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingSummary {
+    #[serde(flatten)]
+    pub timing: Timing,
     pub key: String,
     pub name: String,
     pub context_key: Option<String>,
@@ -108,11 +114,13 @@ impl KnowledgeBase {
         Ok(self
             .conn
             .prepare(
-                "SELECT key,name,context_key,context_name,group_key,linked_key,linked_name
-            FROM meeting_directory WHERE workspace=?1 ORDER BY id DESC",
+                "SELECT key,name,context_key,context_name,group_key,linked_key,linked_name,
+                    phase,placement,revision,color,plan_start_ms,plan_end_ms,started_ms,finished_ms,zone
+            FROM meeting_directory WHERE workspace=?1 AND phase<>'planned' ORDER BY opened_ms DESC,id DESC",
             )?
             .query_map([&self.workspace], |row| {
                 Ok(MeetingSummary {
+                    timing: Timing::read(row)?,
                     key: row.get(0)?,
                     name: row.get(1)?,
                     context_key: row.get(2)?,
@@ -250,44 +258,54 @@ impl KnowledgeBase {
         if key.trim().is_empty() {
             return Err("A meeting needs a key".into());
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let group_id = super::groups::group_id(&tx, &self.workspace, group)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.insert_card(&tx, key, context_key, title, group, context)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn insert_card(
+        &self,
+        tx: &Transaction<'_>,
+        key: &str,
+        context_key: Option<&str>,
+        title: Option<&str>,
+        group: Option<&str>,
+        context: Option<MeetingContext<'_>>,
+    ) -> Result<i64> {
+        let group_id = super::groups::group_id(tx, &self.workspace, group)?;
+        let opened = jiff::Timestamp::now().as_millisecond();
         let (linked_id, explicit) = match context {
             Some(MeetingContext::Chat(key)) => (
-                Some(super::chat::meeting_id(&tx, &self.workspace, key)?),
+                Some(super::chat::meeting_id(tx, &self.workspace, key)?),
                 Some(""),
             ),
             Some(MeetingContext::Text(text)) => (None, Some(text)),
             None => (None, None),
         };
         if let Some(context_key) = context_key {
-            let (context_id, name, goal, body): (i64, String, String, String) = tx.query_row(
-                "SELECT id, name, goal, body FROM contexts WHERE workspace = ?1 AND key = ?2",
-                (&self.workspace, context_key),
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+            let (context_id, name, goal, body): (i64, String, String, String) = tx
+                .query_row(
+                    "SELECT id, name, goal, body FROM contexts WHERE workspace = ?1 AND key = ?2",
+                    (&self.workspace, context_key),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?
+                .ok_or("Набор знаний недоступен.")?;
             let meeting_id: i64 = tx.query_row(
-                "INSERT INTO meetings (workspace, key, context_key, name, goal, context_name,group_id,linked_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,?7,?8) RETURNING id",
+                "INSERT INTO meetings (workspace, key, context_key, name, goal, context_name,group_id,linked_id,placement,opened_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,?7,?8,'none',?9) RETURNING id",
                 params![
                     self.workspace,
                     key,
                     context_key,
                     title.unwrap_or(&name),
                     explicit.unwrap_or(&goal),
-                    name,group_id,linked_id
+                    name,group_id,linked_id,opened
                 ],
                 |row| row.get(0),
             )?;
-            tx.execute(
-                "INSERT INTO meeting_sources (meeting_id, source_id)
-                 SELECT ?1, cs.source_id FROM context_sources cs JOIN sources s ON s.id = cs.source_id
-                 WHERE cs.context_id = ?2 AND s.workspace = ?3 AND s.allowed = 1
-                 AND s.revision IS NOT NULL",
-                params![meeting_id, context_id, self.workspace],
-            )?;
+            self.snapshot_sources(tx, meeting_id, context_id)?;
             if explicit.is_none() && !body.trim().is_empty() {
                 tx.execute(
                     "INSERT INTO fragments (meeting_id, kind, key, quote)
@@ -295,10 +313,11 @@ impl KnowledgeBase {
                     (meeting_id, body),
                 )?;
             }
+            Ok(meeting_id)
         } else {
-            tx.execute(
-                "INSERT INTO meetings (workspace, key, context_key, name, goal,group_id,linked_id)
-                 VALUES (?1, ?2, NULL, ?3, ?6,?4,?5)",
+            Ok(tx.query_row(
+                "INSERT INTO meetings (workspace, key, context_key, name, goal,group_id,linked_id,placement,opened_ms)
+                 VALUES (?1, ?2, NULL, ?3, ?6,?4,?5,'none',?7) RETURNING id",
                 (
                     &self.workspace,
                     key,
@@ -306,19 +325,33 @@ impl KnowledgeBase {
                     group_id,
                     linked_id,
                     explicit.unwrap_or_default(),
+                    opened,
                 ),
-            )?;
+                |row| row.get(0),
+            )?)
         }
-        tx.commit()?;
+    }
+
+    pub(super) fn snapshot_sources(
+        &self,
+        tx: &Transaction<'_>,
+        meeting_id: i64,
+        context_id: i64,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO meeting_sources (meeting_id, source_id)
+             SELECT ?1, cs.source_id FROM context_sources cs JOIN sources s ON s.id = cs.source_id
+             WHERE cs.context_id = ?2 AND s.workspace = ?3 AND s.allowed = 1
+             AND s.revision IS NOT NULL",
+            params![meeting_id, context_id, self.workspace],
+        )?;
         Ok(())
     }
 
     pub fn context_for_turn(&self, meeting: &str, assistant: i64) -> Result<String> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mid = super::chat::active(&tx, &self.workspace, meeting, assistant)?;
-        let text:String=tx.query_row(
-            "SELECT CASE WHEN linked_id IS NULL AND NOT legacy_mixed THEN goal ELSE '' END FROM meetings WHERE id=?1",
-            [mid],|row|row.get(0))?;
+        let text = self.turn_preparation(mid)?;
         if !text.trim().is_empty() {
             tx.execute(
                 "UPDATE chat_messages SET local_context=1 WHERE id=?1",
@@ -362,17 +395,8 @@ impl KnowledgeBase {
         origin: Option<i64>,
         confirmed_independent: bool,
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let meeting_id: i64 = tx.query_row(
-            "SELECT id FROM meetings WHERE workspace = ?1 AND key = ?2",
-            (&self.workspace, meeting),
-            |row| row.get(0),
-        )?;
-        if let Some(origin) = origin {
-            super::provenance::source_message(&tx, meeting_id, origin)?;
-        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let meeting_id = super::chat::meeting_id(&tx, &self.workspace, meeting)?;
         for key in sources {
             let source_id = available_source(&tx, &self.workspace, key)?;
             tx.execute(
@@ -381,10 +405,32 @@ impl KnowledgeBase {
                 (meeting_id, source_id),
             )?;
         }
+        self.write_entries(
+            &tx,
+            (meeting, meeting_id),
+            entries,
+            origin,
+            confirmed_independent,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn write_entries(
+        &self,
+        tx: &Transaction<'_>,
+        (meeting, meeting_id): (&str, i64),
+        entries: &[MeetingEntry],
+        origin: Option<i64>,
+        confirmed_independent: bool,
+    ) -> Result<()> {
+        if let Some(origin) = origin {
+            super::provenance::source_message(tx, meeting_id, origin)?;
+        }
         for entry in entries {
             if origin.is_none() && !confirmed_independent {
                 super::provenance::require_choice(
-                    &tx,
+                    tx,
                     &self.workspace,
                     Some(meeting),
                     &entry.text,
@@ -436,19 +482,35 @@ impl KnowledgeBase {
                 );
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
     pub fn open_meeting(&self, key: &str) -> Result<MeetingCard> {
         let tx = self.conn.unchecked_transaction()?;
+        let (_, card) = self.read_card(&tx, key, false)?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    pub(super) fn read_card(
+        &self,
+        tx: &Transaction<'_>,
+        key: &str,
+        include_plan: bool,
+    ) -> Result<(i64, MeetingCard)> {
         let (id, mut card) = tx.query_row(
-            "SELECT id,name,goal,context_key,context_name,group_key,linked_key,linked_name FROM meeting_directory WHERE workspace=?1 AND key=?2",
-            (&self.workspace, key),
+            "SELECT id,name,goal,context_key,context_name,group_key,linked_key,linked_name,
+                phase,placement,revision,color,plan_start_ms,plan_end_ms,started_ms,finished_ms,zone,
+                preparation,call_url
+             FROM meeting_directory WHERE workspace=?1 AND key=?2 AND (?3 OR phase<>'planned')",
+            (&self.workspace, key, include_plan),
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     MeetingCard {
+                        timing: Timing::read(row)?,
+                        preparation: Preparation::read(row)?,
+                        call_url: row.get("call_url")?,
                         key: key.to_owned(),
                         name: row.get(1)?,
                         goal: row.get(2)?,
@@ -462,7 +524,7 @@ impl KnowledgeBase {
                     },
                 ))
             },
-        )?;
+        ).optional()?.ok_or("Встреча удалена или недоступна.")?;
         card.sources = tx
             .prepare(
                 "SELECT s.key FROM meeting_sources ms
@@ -478,7 +540,6 @@ impl KnowledgeBase {
             )?
             .query_map([id], read_hit)?
             .collect::<rusqlite::Result<_>>()?;
-        tx.commit()?;
-        Ok(card)
+        Ok((id, card))
     }
 }

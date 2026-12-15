@@ -261,6 +261,14 @@ impl Sessions {
         self.0.lock().map(|page| page.busy()).unwrap_or(true)
     }
 
+    fn require_stopped(&self, key: &str) -> Result<(), String> {
+        let page = self.0.lock().map_err(|_| "Сеанс недоступен")?;
+        if page.busy() && page.active.as_ref().and_then(|s| s.meeting_key.as_deref()) == Some(key) {
+            return Err("Сначала остановите захват звука этой встречи.".into());
+        }
+        Ok(())
+    }
+
     fn page_unloaded(&self) {
         if let Ok(mut page) = self.0.lock() {
             page.id = page.id.wrapping_add(1);
@@ -333,6 +341,7 @@ async fn start_session(
     config: Config,
     on_event: Channel<Event>,
     sessions: tauri::State<'_, Sessions>,
+    chat: tauri::State<'_, meetings::Chat>,
 ) -> Result<(), String> {
     config.validate()?;
     if attempt.trim().is_empty() || attempt.len() > 128 {
@@ -340,6 +349,7 @@ async fn start_session(
     }
     let model = config.model_dir()?;
     let owner = config.meeting_key.clone();
+    let _guard = chat.changing()?;
     sessions
         .0
         .lock()
@@ -440,6 +450,19 @@ pub fn run() {
             meetings::library,
             meetings::open_meeting,
             meetings::create_meeting,
+            meetings::calendar::save_calendar,
+            meetings::calendar::calendar_range,
+            meetings::calendar::upcoming,
+            meetings::calendar::unfinished,
+            meetings::calendar::undated,
+            meetings::calendar::calendar_detail,
+            meetings::calendar::reschedule,
+            meetings::calendar::unschedule,
+            meetings::calendar::activate,
+            meetings::calendar::finish,
+            meetings::calendar::open_meeting_link,
+            meetings::calendar::transcript_tracks,
+            meetings::calendar::read_transcript,
             meetings::save_group,
             meetings::delete_group,
             meetings::move_meeting,

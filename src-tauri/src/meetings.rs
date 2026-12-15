@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use meetyai::knowledge::{
-    ChatMessage, ContextSummary, EntryKind, Evidence, KnowledgeBase, MeetingCard, MeetingEntry,
-    MeetingSummary, ProjectContext,
+    Addition, ChatMessage, ContextSummary, CreateInput, DeleteIntent, Evidence, KnowledgeBase,
+    MeetingCard, MeetingSummary, Phase, ProjectContext,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -12,6 +12,10 @@ use tauri::ipc::Channel;
 use super::{archive, codex, settings};
 use meetyai::knowledge::{MeetingGroup, WorkStep};
 use tauri::Manager;
+
+pub(crate) mod calendar;
+#[cfg(test)]
+mod tests;
 
 const WORKSPACE: &str = "accountingsystemfrontend";
 type Result<T> = std::result::Result<T, String>;
@@ -32,6 +36,13 @@ struct ActiveTurn {
     linked: Option<String>,
     attempt: String,
     cancel: Arc<AtomicBool>,
+    revoked: bool,
+}
+
+impl ActiveTurn {
+    fn depends_on(&self, key: &str) -> bool {
+        self.meeting == key || self.linked.as_deref() == Some(key)
+    }
 }
 
 #[derive(Default)]
@@ -44,8 +55,26 @@ pub(crate) struct Chat {
 }
 
 impl Chat {
+    pub(crate) fn changing(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.changes.try_lock().map_err(|_| BUSY.into())
+    }
+
+    fn edit(&self, key: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.changing()?;
+        if self
+            .active
+            .lock()
+            .map_err(|_| BUSY)?
+            .as_ref()
+            .is_some_and(|turn| turn.depends_on(key))
+        {
+            return Err("Дождитесь завершения ответа.".into());
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn idle(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        let guard = self.changes.try_lock().map_err(|_| BUSY)?;
+        let guard = self.changing()?;
         if self.active.lock().map_err(|_| BUSY)?.is_some() {
             return Err("Дождитесь завершения ответа.".into());
         }
@@ -62,10 +91,11 @@ impl Chat {
 
     fn stop_affected(&self, key: &str, deleting: bool) -> Result<()> {
         let mut active = self.active.lock().map_err(|_| BUSY)?;
-        while let Some(turn) = active.as_ref() {
-            if turn.meeting != key && (!deleting || turn.linked.as_deref() != Some(key)) {
+        while let Some(turn) = active.as_mut() {
+            if turn.meeting != key && (!deleting || !turn.depends_on(key)) {
                 break;
             }
+            turn.revoked = true;
             turn.cancel.store(true, Ordering::Release);
             active = self.finished.wait(active).map_err(|_| BUSY)?;
         }
@@ -148,6 +178,7 @@ pub(crate) fn save_group(
     origin: Option<i64>,
     confirmed_values: Option<Vec<String>>,
 ) -> Result<Library> {
+    let _guard = chat.changing()?;
     let db = database()?;
     let group = match key {
         Some(key) => {
@@ -191,6 +222,7 @@ pub(crate) fn move_meeting(
     key: String,
     group_key: Option<String>,
 ) -> Result<Library> {
+    let _guard = chat.changing()?;
     let db = database()?;
     db.move_meeting(&key, group_key.as_deref())
         .map_err(db_error)?;
@@ -199,6 +231,7 @@ pub(crate) fn move_meeting(
 
 #[tauri::command]
 pub(crate) fn delete_group(chat: tauri::State<'_, Chat>, key: String) -> Result<Library> {
+    let _guard = chat.changing()?;
     let db = database()?;
     db.delete_group(&key).map_err(db_error)?;
     chat.list(&db, false)
@@ -218,16 +251,45 @@ pub(crate) async fn unlink_meeting(app: tauri::AppHandle, key: String) -> Result
     .map_err(|_| BUSY)?
 }
 
+fn remove_confirmed(
+    db: &KnowledgeBase,
+    chat: &Chat,
+    sessions: &crate::Sessions,
+    key: &str,
+    expected_revision: i64,
+    phase: Phase,
+    intent: DeleteIntent,
+) -> Result<()> {
+    let _guard = chat.changes.lock().map_err(|_| BUSY)?;
+    db.validate_delete(key, expected_revision, phase, intent)
+        .map_err(db_error)?;
+    let _deleting = sessions.begin_delete(key)?;
+    chat.stop_affected(key, true)?;
+    db.delete_confirmed(key, expected_revision, phase, intent)
+        .map_err(db_error)
+}
+
 #[tauri::command]
-pub(crate) async fn delete_meeting(app: tauri::AppHandle, key: String) -> Result<Library> {
+pub(crate) async fn delete_meeting(
+    app: tauri::AppHandle,
+    key: String,
+    expected_revision: i64,
+    phase: Phase,
+    intent: DeleteIntent,
+) -> Result<Library> {
     tauri::async_runtime::spawn_blocking(move || {
         let chat = app.state::<Chat>();
         let sessions = app.state::<crate::Sessions>();
-        let _guard = chat.changes.lock().map_err(|_| BUSY)?;
-        let _deleting = sessions.begin_delete(&key)?;
-        chat.stop_affected(&key, true)?;
         let db = database()?;
-        db.delete_meeting(&key).map_err(db_error)?;
+        remove_confirmed(
+            &db,
+            &chat,
+            &sessions,
+            &key,
+            expected_revision,
+            phase,
+            intent,
+        )?;
         chat.list(&db, true)
     })
     .await
@@ -247,9 +309,17 @@ pub(crate) struct PasteSource {
 }
 
 #[tauri::command]
-pub(crate) fn check_paste(key: Option<String>, text: String) -> Result<Option<PasteSource>> {
-    Ok(database()?
-        .check_paste(key.as_deref(), &text)
+pub(crate) fn check_paste(
+    key: Option<String>,
+    text: String,
+    editing: Option<String>,
+) -> Result<Option<PasteSource>> {
+    let db = database()?;
+    let source = match editing {
+        Some(owner) => db.check_preparation_change(&owner, &text),
+        None => db.check_paste(key.as_deref(), &text),
+    };
+    Ok(source
         .map_err(db_error)?
         .map(|(evidence_id, meeting_name)| PasteSource {
             evidence_id,
@@ -266,8 +336,8 @@ pub(crate) struct Detail {
 
 fn detail(db: &KnowledgeBase, key: &str) -> Result<Detail> {
     Ok(Detail {
-        card: db.open_meeting(key).map_err(|e| e.to_string())?,
-        messages: db.messages(key).map_err(|e| e.to_string())?,
+        card: db.open_meeting(key).map_err(db_error)?,
+        messages: db.messages(key).map_err(db_error)?,
     })
 }
 
@@ -277,37 +347,10 @@ pub(crate) fn open_meeting(key: String) -> Result<Detail> {
 }
 
 #[tauri::command]
-pub(crate) fn create_meeting(
-    name: String,
-    context: Option<String>,
-    group_key: Option<String>,
-    text: Option<String>,
-    linked_key: Option<String>,
-    origin: Option<i64>,
-    confirmed_values: Option<Vec<String>>,
-) -> Result<Detail> {
-    use meetyai::knowledge::MeetingContext;
-    let mut db = database()?;
-    let choice = match (text.as_deref(), linked_key.as_deref()) {
-        (Some(value), None) if value.len() <= 32768 => MeetingContext::Text(value.trim()),
-        (None, Some(key)) if !key.is_empty() => MeetingContext::Chat(key),
-        _ => return Err("Укажите один контекст — текст или выбранный чат.".into()),
-    };
-    shared_fields(
-        &db,
-        &[&name, text.as_deref().unwrap_or_default()],
-        origin,
-        confirmed_values.as_deref().unwrap_or_default(),
-    )
-    .map_err(db_error)?;
-    let key = db
-        .create_meeting_in(
-            name.trim(),
-            context.as_deref(),
-            group_key.as_deref(),
-            choice,
-        )
-        .map_err(db_error)?;
+pub(crate) fn create_meeting(chat: tauri::State<'_, Chat>, input: CreateInput) -> Result<Detail> {
+    let _guard = chat.changing()?;
+    let db = database()?;
+    let key = db.create_quick(&input).map_err(db_error)?;
     detail(&db, &key)
 }
 
@@ -341,38 +384,18 @@ pub(crate) fn save_context(
     .map_err(db_error)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Addition {
-    kind: String,
-    key: String,
-    text: String,
-    anchor_source: Option<String>,
-    time_ms: Option<i64>,
-    origin: Option<i64>,
-    confirmed_independent: Option<bool>,
-}
-
 #[tauri::command]
 pub(crate) fn save_meeting(
+    chat: tauri::State<'_, Chat>,
     key: String,
     entry: Option<Addition>,
     source: Option<String>,
 ) -> Result<Detail> {
+    let _guard = chat.edit(&key)?;
     let mut db = database()?;
     match (entry, source) {
         (Some(entry), None) => {
-            let data = MeetingEntry {
-                kind: match entry.kind.as_str() {
-                    "note" => EntryKind::Note,
-                    "text" => EntryKind::Text,
-                    _ => return Err("Неизвестный тип материала".into()),
-                },
-                key: entry.key,
-                text: entry.text,
-                anchor_source: entry.anchor_source,
-                time_ms: entry.time_ms,
-            };
+            let data = entry.entry().map_err(db_error)?;
             db.save_entry(
                 &key,
                 &data,
@@ -394,23 +417,25 @@ pub(crate) fn open_evidence(key: String, id: i64, external: bool) -> Result<Evid
         .open_evidence(&key, id)
         .map_err(|_| "Источник изменился или доступ к нему закрыт.")?;
     if external {
-        let url = evidence
+        let link = evidence
             .link
             .as_deref()
-            .and_then(|link| url::Url::parse(link).ok())
-            .filter(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.has_host()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
             .ok_or("У этого источника нет веб-ссылки.")?;
-        std::process::Command::new("explorer.exe")
-            .arg(url.as_str())
-            .spawn()
-            .map_err(|_| "Не удалось открыть документ в браузере.")?;
+        open_web(link, browser)?;
     }
     Ok(evidence)
+}
+
+fn browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+}
+
+fn open_web(link: &str, open: impl FnOnce(&str) -> std::io::Result<()>) -> Result<()> {
+    let url = meetyai::knowledge::web_link(link).map_err(db_error)?;
+    open(url.as_str()).map_err(|_| "Не удалось открыть ссылку в браузере.".into())
 }
 
 #[derive(Deserialize)]
@@ -548,7 +573,7 @@ pub(crate) async fn ask(
     let chat = app.state::<Chat>();
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let _guard = chat.changes.try_lock().map_err(|_| BUSY)?;
+        let _guard = chat.changing()?;
         let mut active = chat.active.lock().map_err(|_| BUSY)?;
         if active.is_some() {
             return Err("Дождитесь завершения ответа или отмените запрос.".into());
@@ -559,12 +584,16 @@ pub(crate) async fn ask(
             linked: card.linked_key,
             attempt: input.attempt.clone(),
             cancel: cancel.clone(),
+            revoked: false,
         });
     }
     let result =
         tauri::async_runtime::spawn_blocking(move || answer(input, &cancel, on_event)).await;
-    *chat.active.lock().map_err(|_| BUSY)? = None;
+    let completed = chat.active.lock().map_err(|_| BUSY)?.take();
     chat.finished.notify_all();
+    if completed.is_some_and(|turn| turn.revoked) {
+        return Err("Доступ к встрече изменился. Откройте её заново.".into());
+    }
     result.map_err(|_| "Сбой при получении ответа. Откройте встречу повторно.")?
 }
 

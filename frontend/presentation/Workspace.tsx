@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Button } from "@ui-sdk/react/button";
 import { Drawer, DrawerTrigger } from "@ui-sdk/react/drawer";
@@ -10,7 +10,7 @@ import type { Settings } from "../domain/settings";
 import { preferences } from "../infrastructure/settings";
 import { SettingsPage, type SettingsSection } from "./SettingsPage";
 import type { ReadingPosition } from "../application/useReadingPosition";
-import { needsOriginChoice, type Addition, type Library, type Meeting, type NewMeeting, type Summary } from "../domain/meeting";
+import { needsOriginChoice, type Addition, type Library, type Meeting, type NewMeeting, type CalendarItem, emptyCard } from "../domain/meeting";
 import { meetings } from "../infrastructure/meetings";
 import { tauriCapture } from "../infrastructure/tauriCapture";
 import { WindowBar } from "./WindowBar";
@@ -25,7 +25,12 @@ import { Dialog } from "./Dialog";
 import { Studio } from "./Studio";
 import { phaseName } from "./format";
 
-type Navigate = (action: () => void) => void;
+import { Unfinished } from "./Unfinished";
+
+const Calendar = lazy(() => import("./Calendar").then(module => ({ default: module.Calendar })));
+
+type Destination = (saved?: Meeting) => void;
+type Navigate = (action: Destination) => void;
 type MeetingView = "chat" | "transcript" | "notes";
 
 const meetingsKeys = "ctrl+shift+l ctrl+shift+д";
@@ -33,8 +38,9 @@ const notesKeys = "ctrl+shift+n ctrl+shift+т";
 const drawerWidth = "(max-width: 1050px)";
 const notesTabWidth = "(max-width: 780px)";
 
-function Room({ meeting, sources, update, register, unlink, chat, loading, position, settings, editing, setCapturing, openMcp, openProfile }: {
-  meeting: Meeting; sources: string[]; update: (room: Meeting) => void;
+function Room({ meeting, groupName, sources, update, register, unlink, chat, loading, position, settings, editing, setCapturing, openMcp, openProfile, start, finish, calendar }: {
+  start: (item: CalendarItem) => void; finish: (item: CalendarItem) => void; calendar: (key: string, undated: boolean) => void;
+  meeting: Meeting; groupName?: string; sources: string[]; update: (room: Meeting) => void;
   register: (guard: Navigate | null) => void; unlink: () => Promise<void>;
   chat: Conversation; loading: boolean; openMcp: () => void;
   position: ReadingPosition;
@@ -50,12 +56,10 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
   const notesHint = useShortcutHint(notesKeys);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const [leave, setLeave] = useState<(() => void) | null>(null);
+  const [leave, setLeave] = useState<Destination | null>(null);
   const capture = useCaptureSession(tauriCapture, meeting.key, settings.audio);
   const busy = !!chat.pending || loading;
   const changed = !!draft.text.trim();
-  const dirty = useRef(false);
-  dirty.current = changed || saving;
   function selectView(next: MeetingView) {
     if (next === "notes" && view !== "notes") {
       previousView.current = view;
@@ -93,17 +97,6 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
   }, [capture.busy, setCapturing]);
 
   useEffect(() => {
-    if (editing) return;
-    const app = getCurrentWindow();
-    const listening = app.onCloseRequested(event => {
-      if (!dirty.current) return;
-      event.preventDefault();
-      setLeave(() => () => void app.destroy());
-    });
-    return () => { void listening.then(remove => remove()); };
-  }, [editing]);
-
-  useEffect(() => {
     if (!capture.busy && !saving && !changed) return;
     register(action => {
       if (capture.busy || saving) {
@@ -118,12 +111,12 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
   async function refresh() {
     try { update(await meetings.open(meeting.key)); }
     catch (cause) {
-      update({ ...meeting, entries: [], messages: [], goal: "", sources: [] });
+      update({ ...meeting, entries: [], messages: [], goal: "", sources: [], preparation: emptyCard().preparation, callUrl: null });
       setError(String(cause));
     }
   }
 
-  async function save(source?: string, separate?: Addition) {
+  async function save(source?: string, separate?: Addition, afterSave?: Destination) {
     if (saving || busy) return false;
     if (!source && !separate && changed && draft.timeMs != null && draft.timeMs < 0) {
       setError("Момент встречи не может быть отрицательным.");
@@ -132,7 +125,9 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
     setSaving(true);
     setError("");
     try {
-      update(await meetings.save(meeting.key, separate ?? (!source && changed ? draft : undefined), source));
+      const saved = await meetings.save(meeting.key, separate ?? (!source && changed ? draft : undefined), source);
+      update(saved);
+      afterSave?.(saved);
       if (!source && !separate) change(emptyEntry());
       return true;
     } catch (cause) {
@@ -146,11 +141,24 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
 
   return <section className="room">
     <header className="room-head">
-      <div><h1 title={meeting.name}>{meeting.name}</h1>
-        {meeting.contextName && <span className="mode"><Icon name="layers"/>{meeting.contextName}</span>}
+      <div className="room-title">
+        <h1 title={meeting.name}>{meeting.name}</h1>
+        {(groupName || meeting.contextName) && <div className="room-meta">
+          {groupName && <span title={groupName}><Icon name="folder" size={14}/><span>{groupName}</span></span>}
+          {meeting.contextName && <span title={meeting.contextName}><Icon name="layers" size={14}/><span>{meeting.contextName}</span></span>}
+        </div>}
       </div>
+      <div className="room-actions">
+      <Button className="icon-button" disabled={loading} title={meeting.placement === "timed" ? "Открыть в календаре" : "Назначить дату"}
+        aria-label={meeting.placement === "timed" ? "Открыть в календаре" : "Назначить дату"}
+        onClick={() => calendar(meeting.key, meeting.placement !== "timed")}><Icon name="calendar" size={18}/></Button>
+      {meeting.phase === "chat" && <Button className="small-action" aria-label="Начать встречу в этом чате" data-agent-confirm="Начать встречу в этом чате"
+        disabled={loading || saving || capture.busy} onClick={() => start(meeting)}>Начать встречу</Button>}
+      {meeting.phase === "active" && <Button className="small-action" data-agent-confirm="Завершить текущую встречу"
+        disabled={loading || saving} onClick={() => finish(meeting)}>Завершить встречу</Button>}
       {view !== "transcript" && <Button className={`status ${capture.session.phase}`} title="Открыть управление звуком"
         onClick={() => setView("transcript")}><Icon name={capture.busy ? "wave" : "micOff"}/>{phaseName[capture.session.phase]}</Button>}
+      </div>
     </header>
     {meeting.linkedKey && <div className="linked-meeting">
       <Icon name="chain"/><span>Связан с чатом «{meeting.linkedName}»</span>
@@ -186,8 +194,8 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
       <p>{draft.kind === "note" ? "Заметка" : "Материал"} останется в этой встрече.</p>
       {error && <p role="alert">{error}</p>}
       <div className="dialog-actions">
-        <Button className="small-action" data-agent-confirm="Закрыть встречу без сохранения черновика" onClick={leave} disabled={saving}>Без сохранения</Button>
-        <Button className="primary" data-agent-confirm="Сохранить изменения и закрыть встречу" disabled={busy || saving} onClick={async () => { if (await save()) leave(); }}>Сохранить встречу</Button>
+        <Button className="small-action" data-agent-confirm="Закрыть встречу без сохранения черновика" onClick={() => { change(emptyEntry()); setLeave(null); leave(); }} disabled={saving}>Без сохранения</Button>
+        <Button className="primary" data-agent-confirm="Сохранить изменения и закрыть встречу" disabled={busy || saving} onClick={async () => { if (await save(undefined, undefined, leave)) setLeave(null); }}>Сохранить встречу</Button>
       </div>
     </Dialog>}
     {unconfirmed === draft && <ConfirmDraft text={draft.text} close={() => ask(undefined)}
@@ -204,6 +212,9 @@ export function Workspace() {
   const [active, open] = useState<Meeting>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [calendarActive, showCalendar] = useState(false);
+  const [target, setTarget] = useState<{ key: string; undated?: boolean }>();
+  const [removed, setRemoved] = useState<string>();
   const [collapsed, collapse] = useState(false);
   const [menu, toggle] = useState(false);
   const [formId, setFormId] = useState(0);
@@ -224,6 +235,7 @@ export function Workspace() {
     return next;
   }
   const chat = useConversation(active, update);
+  const navigating = useRef(false);
   async function refresh() {
     setLibrary(await meetings.library());
     setError("");
@@ -237,7 +249,7 @@ export function Workspace() {
   useEffect(() => { void initialize(); }, []);
   useShortcut(library && settings && !editing ? meetingsKeys : null, event => {
     if (event.isComposing) return;
-    if (window.matchMedia(drawerWidth).matches) {
+    if (window.matchMedia(drawerWidth).matches || document.querySelector(".calendar-screen[data-panel=true]:not([hidden])")) {
       toggle(!menu);
     } else {
       if (!collapsed && document.activeElement?.closest(".sidebar")) meetingsButton.current?.focus();
@@ -273,19 +285,21 @@ export function Workspace() {
     if (active) {
       try { update(await meetings.open(active.key)); }
       catch (cause) {
-        update({ ...active, messages: [], entries: [], sources: [], goal: "" });
+        update({ ...active, messages: [], entries: [], goal: "", sources: [], preparation: emptyCard().preparation, callUrl: null });
         setError(String(cause));
       }
     }
     if (next) configure(next);
     edit(undefined);
   }
-  async function exitFromSettings() {
+  function closeWindow() {
     const destroy = () => void getCurrentWindow().destroy();
-    if (!guard.current) return destroy();
-    await finishSettings();
     if (guard.current) guard.current(destroy);
     else destroy();
+  }
+  async function exitFromSettings() {
+    if (guard.current) await finishSettings();
+    closeWindow();
   }
   useEffect(() => {
     if (!active || loading) return;
@@ -300,7 +314,7 @@ export function Workspace() {
       } catch (cause) {
         if (!current) return;
         chat.forget(active.key);
-        update({ ...active, messages: [], entries: [], goal: "", sources: [] });
+        update({ ...active, messages: [], entries: [], goal: "", sources: [], preparation: emptyCard().preparation, callUrl: null });
         setError(String(cause));
       }
     }
@@ -311,40 +325,111 @@ export function Workspace() {
     };
   }, [active, loading]);
   useEffect(() => {
-    if (active || editing || !settings) return;
+    if (editing || !settings) return;
     const app = getCurrentWindow();
     const listening = app.onCloseRequested(event => {
       if (!guard.current) return;
       event.preventDefault();
-      guard.current(() => void app.destroy());
+      closeWindow();
     });
     return () => { void listening.then(remove => remove()); };
-  }, [settings, active, editing]);
-  async function navigate(key?: string, create?: NewMeeting, initialGroup?: string) {
-    if (loading) return;
+  }, [settings, editing]);
+  async function recover(item: CalendarItem, cause: unknown) {
+    setError(String(cause));
+    const next = await meetings.library().catch(() => undefined);
+    if (next) setLibrary(next);
+    if (active?.key !== item.key) return;
+    try {
+      const updated = await meetings.open(item.key);
+      if (updated.linkedKey !== active.linkedKey) chat.forget(item.key);
+      update(updated);
+    } catch {
+      chat.forget(item.key);
+      update({ ...active, messages: [], entries: [], goal: "", sources: [], preparation: emptyCard().preparation, callUrl: null });
+      setError(String(cause) + " Не удалось обновить встречу.");
+    }
+  }
+  async function navigate(key?: string, create?: NewMeeting, initialGroup?: string, activate?: CalendarItem) {
+    if (loading || navigating.current) return;
+    navigating.current = true;
     toggle(false);
     setLoading(true);
     setError("");
     try {
-      const room = create ? await meetings.create(create) : key ? await meetings.open(key) : undefined;
+      const room = activate ? await meetings.activate(activate)
+        : create ? await meetings.create(create)
+        : key ? await meetings.open(key) : undefined;
       open(room);
+      showCalendar(false);
       setGroup(initialGroup);
       if (!room) setFormId(id => id + 1);
       await refresh();
     } catch (cause) {
-      setError(String(cause));
+      if (activate) await recover(activate, cause);
+      else setError(String(cause));
     } finally {
+      navigating.current = false;
       setLoading(false);
     }
   }
-  function go(key?: string, initialGroup?: string) {
+  function guarded(action: Destination) {
     toggle(false);
-    const action = () => void navigate(key, undefined, initialGroup);
     if (guard.current) guard.current(action);
     else action();
   }
+  function go(key?: string, initialGroup?: string) {
+    if (key && key === active?.key) { toggle(false); return; }
+    guarded(() => void navigate(key, undefined, initialGroup));
+  }
+  function calendar(key?: string, undated?: boolean) {
+    if (loading || editing) return;
+    if (calendarActive && !key) { toggle(false); return; }
+    guarded(() => {
+      setError("");
+      open(undefined);
+      setTarget(key ? { key, undated } : undefined);
+      showCalendar(true);
+    });
+  }
+  function start(item: CalendarItem) {
+    guarded(saved => void navigate(undefined, undefined, undefined, saved?.key === item.key ? saved : item));
+  }
+  async function complete(item: CalendarItem) {
+    if (loading || navigating.current) return;
+    navigating.current = true;
+    setLoading(true);
+    setError("");
+    try {
+      const finished = await meetings.finish(item);
+      open(current => current?.key === item.key ? { ...current, ...finished } : current);
+      await refresh();
+    } catch (cause) {
+      await recover(item, cause);
+    } finally {
+      navigating.current = false;
+      setLoading(false);
+    }
+  }
+  function finish(item: CalendarItem) {
+    if (active?.key === item.key) guarded(saved => void complete(saved ?? item));
+    else void complete(item);
+  }
   function update(room: Meeting) {
-    open(current => current?.key === room.key ? room : current);
+    open(current => current?.key === room.key && room.revision >= current.revision ? room : current);
+    setLibrary(current => {
+      const summary = current?.meetings.find(item => item.key === room.key);
+      if (!current || !summary || summary.revision >= room.revision) return current;
+      const updated = { ...summary, revision: room.revision, phase: room.phase, linkedKey: room.linkedKey,
+        linkedName: room.linkedName, groupKey: room.groupKey, name: room.name };
+      return { ...current, meetings: current.meetings.map(item => item === summary ? updated : item) };
+    });
+  }
+  function changeLibrary(next: Library) {
+    setLibrary(next);
+    open(current => {
+      const summary = next.meetings.find(item => item.key === current?.key);
+      return current && summary && summary.revision > current.revision ? { ...current, ...summary } : current;
+    });
   }
   async function unlink() {
     if (!active || loading) return;
@@ -360,11 +445,12 @@ export function Workspace() {
       setLoading(false);
     }
   }
-  async function remove(room: Summary) {
-    if (loading) return;
+  async function remove(room: CalendarItem) {
+    if (loading) throw new Error("Дождитесь завершения операции.");
     setLoading(true);
     try {
-      const next = await meetings.remove(room.key);
+      const next = await meetings.remove(room);
+      setRemoved(room.key);
       chat.forget(room.key, true);
       positions.current.delete(room.key);
       setLibrary(next);
@@ -374,11 +460,15 @@ export function Workspace() {
         try { update(await meetings.open(active.key)); }
         catch (cause) { open(undefined); setError(String(cause)); }
       }
+    } catch (cause) {
+      await refresh().catch(() => {});
+      throw cause;
     } finally {
       setLoading(false);
     }
   }
-  const bar = <WindowBar>
+  const bar = <WindowBar tools={library && settings && !editing &&
+    <Unfinished rooms={library.meetings} busy={loading} go={go} finish={finish}/>}>
     <div className="window-brand">
       <div className="wordmark"><BrandMark/><span>Meety<span className="wordmark-ai">AI</span></span></div>
       {library && settings && <>
@@ -391,6 +481,12 @@ export function Workspace() {
           title={`Встречи (${meetingsHint.text})`}><Icon name="menu" size={19}/></DrawerTrigger>
       </>}
     </div>
+    {library && settings && !editing && <nav className="window-shortcuts" aria-label="Разделы">
+      <Button className="icon-button" aria-label="Главная" title="Главная" disabled={loading}
+        aria-current={!active && !calendarActive ? "page" : undefined} onClick={() => go()}><Icon name="home"/></Button>
+      <Button className="icon-button" aria-label="Календарь" title="Календарь" disabled={loading}
+        aria-current={calendarActive ? "page" : undefined} onClick={() => calendar()}><Icon name="calendar"/></Button>
+    </nav>}
     {library && settings && <MeetingSearch library={library} activeKey={active?.key} go={go} disabled={loading || !!editing}/>}
   </WindowBar>;
   if (!library || !settings) return <main className="startup">
@@ -408,15 +504,22 @@ export function Workspace() {
     <Drawer side="left" open={menu} onOpenChange={toggle}>
       {bar}
       <Sidebar inDrawer={menu} library={library} activeKey={active?.key} busy={loading || !!editing} go={go}
-        change={setLibrary} remove={remove} settings={() => void settingsPage()}/>
+        calendar={calendar} calendarActive={calendarActive} start={start}
+        change={changeLibrary} remove={remove} settings={() => void settingsPage()}/>
     </Drawer>
     <div className="content" hidden={!!editing}>
       {error && <div role="alert" className="room-error">{error}<Button className="icon-button" aria-label="Закрыть ошибку" onClick={() => setError("")}><Icon name="close"/></Button></div>}
-      {active ? <Room key={active.key} meeting={active} sources={library.sources} update={update} unlink={unlink}
+      {calendarActive && <Suspense fallback={<div className="feed-empty">Открываем календарь…</div>}>
+        <Calendar library={library} target={target} visible={!editing} changed={refresh}
+          open={go} start={start} finish={finish} remove={remove} busy={loading} removed={removed}
+          register={handler => { guard.current = handler; }}/>
+      </Suspense>}
+      {active ? <Room start={start} finish={finish} calendar={calendar} key={active.key} meeting={active}
+        groupName={library.groups.find(item => item.key === active.groupKey)?.name} sources={library.sources} update={update} unlink={unlink}
         chat={chat} settings={settings} editing={!!editing} setCapturing={setCapturing} openMcp={() => void settingsPage("MCP-серверы")}
         openProfile={() => void settingsPage(settings.activeAgent === "codex" ? "Codex" : "Агенты")}
         position={position(active.key)} loading={loading} register={handler => { guard.current = handler; }}/>
-        : <StartMeeting key={formId} initialGroup={group} register={handler => { guard.current = handler; }} library={library} refresh={refresh} busy={loading} start={data => void navigate(undefined, data)}/>}
+        : !calendarActive && <StartMeeting calendar={calendar} key={formId} initialGroup={group} register={handler => { guard.current = handler; }} library={library} refresh={refresh} busy={loading} start={data => void navigate(undefined, data)}/>}
     </div>
     {editing && <SettingsPage initial={editing.initial} initialSection={editing.section} close={() => void finishSettings()} exit={exitFromSettings} saved={finishSettings}/>}
   </main>;

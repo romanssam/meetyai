@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   build: {
+    license: { fileName: "licenses.md" },
     rollupOptions: {
       output: { manualChunks: { react: ["react", "react-dom/client"], markdown: ["react-markdown", "remark-gfm"] } },
     },

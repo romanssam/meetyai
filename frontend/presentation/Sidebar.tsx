@@ -13,10 +13,11 @@ import { useSharedPaste } from "./Paste";
 
 type Menu = { type: "group" | "rename"; group?: Group } | { type: "chat" | "delete"; room: Summary };
 
-export function Sidebar({ library, activeKey, busy, go, change, remove, settings, inDrawer }: {
+export function Sidebar({ library, activeKey, busy, go, change, remove, settings, inDrawer, calendar, calendarActive, start }: {
   library: Library; activeKey?: string; busy: boolean; go: (key?: string, group?: string) => void;
   change: (library: Library) => void; remove: (room: Summary) => Promise<void>;
   settings: () => void; inDrawer: boolean;
+  calendar: (key?: string, undated?: boolean) => void; calendarActive: boolean; start: (item: Summary) => void;
 }) {
   const [menu, setMenu] = useState<Menu>();
   const [name, setName] = useState("");
@@ -88,6 +89,9 @@ export function Sidebar({ library, activeKey, busy, go, change, remove, settings
       <DrawerClose className="icon-button" aria-label="Закрыть список"><Icon name="close"/></DrawerClose>
     </div>}
     <Button className="new-meeting" onClick={() => go()} disabled={disabled}><Icon name="edit"/>Новая встреча<Icon name="add" size={18}/></Button>
+    <Button className="calendar-navigation" onClick={() => calendar()} disabled={disabled} aria-current={calendarActive ? "page" : undefined}>
+      <Icon name="calendar"/>Календарь
+    </Button>
     <div className="section-heading">
       <h2>Встречи</h2>
       <Button className="icon-button" title="Создать группу" aria-label="Создать группу" disabled={disabled} onClick={() => groupMenu()}><Icon name="folderAdd" size={18}/></Button>
@@ -140,6 +144,13 @@ export function Sidebar({ library, activeKey, busy, go, change, remove, settings
         </div>
       </>}
       {menu.type === "chat" && room && <div className="fields">
+        <div className="chat-calendar-actions">
+          <Button className="small-action" disabled={disabled} onClick={() => { close(); calendar(room.key, room.placement !== "timed"); }}>
+            <Icon name="calendar"/>{room.placement === "timed" ? "В календаре" : "Назначить дату"}
+          </Button>
+          {room.phase === "chat" && <Button className="small-action" disabled={disabled}
+            data-agent-confirm="Начать встречу в этом чате" onClick={() => { close(); start(room); }}>Начать встречу</Button>}
+        </div>
         <GroupField groups={groups} label="Переместить в группу" value={groupKey} change={setGroup}/>
         <div className="dialog-actions">
           <Button className="cancel" disabled={disabled} onClick={() => setMenu({ type: "delete", room })}><Icon name="trash"/>Удалить чат</Button>
@@ -150,7 +161,7 @@ export function Sidebar({ library, activeKey, busy, go, change, remove, settings
       {menu.type === "delete" && room && <>
         <p>В чате <strong>«{uniqueName(room, rooms)}»</strong> остановятся ответ и запись. Отменить удаление нельзя.</p>
         <ul className="deletion-list">
-          <li>Карточка, переписка, частичные ответы и отправленные фрагменты речи</li>
+          <li>Встреча в календаре, переписка, частичные ответы и отправленные фрагменты речи</li>
           <li>Заметки, несохранённые правки и материалы этой встречи</li>
           <li>Связи, цитаты, зависимые ответы, история инструментов и поисковые индексы</li>
           <li>Файлы звука и расшифровки, которые принадлежат чату</li>

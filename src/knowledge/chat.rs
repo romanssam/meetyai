@@ -76,11 +76,14 @@ pub(super) fn quotes_excerpt(question: &str, excerpt: &str) -> bool {
 }
 
 pub(super) fn meeting_id(conn: &Connection, workspace: &str, key: &str) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT id FROM meetings WHERE workspace=?1 AND key=?2",
-        (workspace, key),
-        |row| row.get(0),
-    )?)
+    Ok(conn
+        .query_row(
+            "SELECT id FROM meetings WHERE workspace=?1 AND key=?2 AND phase<>'planned'",
+            (workspace, key),
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or("Чат недоступен. Проверьте, что встреча уже начата.")?)
 }
 
 pub(super) fn active(
@@ -90,7 +93,7 @@ pub(super) fn active(
     assistant: i64,
 ) -> Result<i64> {
     Ok(conn.query_row("SELECT a.meeting_id FROM readable_messages a JOIN meetings m ON m.id=a.meeting_id
-        WHERE m.workspace=?1 AND m.key=?2 AND a.id=?3 AND a.role='assistant' AND a.status='streaming' AND a.readable",
+        WHERE m.workspace=?1 AND m.key=?2 AND m.phase<>'planned' AND a.id=?3 AND a.role='assistant' AND a.status='streaming' AND a.readable",
         (workspace,meeting,assistant), |row| row.get(0)).optional()?.ok_or("Ответ уже завершён или принадлежит другой встрече")?)
 }
 

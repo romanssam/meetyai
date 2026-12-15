@@ -214,12 +214,8 @@ fn live_app_server() {
     }
 }
 
-#[test]
-fn cli_receives_only_the_selected_source_and_loses_it_after_unlink() {
-    use meetyai::knowledge::{EntryKind, MeetingContext, MeetingEntry, ProjectContext};
-    let dir = tempfile::tempdir().unwrap();
-    let path = program::fixture(dir.path());
-    let mut db = KnowledgeBase::open(dir.path().join("db"), "qa").unwrap();
+fn configure_cli(db: &KnowledgeBase, dir: &std::path::Path) {
+    let path = program::fixture(dir);
     let agent = Agent {
         key: "fixture".into(),
         name: "Fixture".into(),
@@ -232,6 +228,54 @@ fn cli_receives_only_the_selected_source_and_loses_it_after_unlink() {
     settings.active_agent = agent.key.clone();
     settings.agents.push(agent);
     db.save_settings(0, &json!(settings), &[]).unwrap();
+}
+
+#[test]
+fn cli_receives_own_preparation_on_each_turn_and_never_the_call_url() {
+    use meetyai::knowledge::{CreateInput, MeetingContext};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = KnowledgeBase::open(dir.path().join("db"), "qa").unwrap();
+    configure_cli(&db, dir.path());
+    let previous = db
+        .create_meeting_in("Первый", None, None, MeetingContext::Text("NEVER_PRIVATE"))
+        .unwrap();
+    let input: CreateInput = serde_json::from_value(json!({
+        "name":"Тест", "groupKey":null, "context":null, "linkedKey":previous,
+        "callUrl":"https://meet.example.test/NEVER_CALL?token=local", "color":"mint",
+        "preparation":{"goal":"Сверить сроки","description":"План действий",
+            "agenda":"Выбор даты","questions":"Кто отвечает?", "links":["https://docs.example.test/check"]},
+        "confirmedValues":[], "entries":[], "intent":"start", "zone":"UTC",
+        "requestId":"814c3731-2d22-4c8c-b5ef-ba01594a4aed",
+    })).unwrap();
+    let key = db.create_quick(&input).unwrap();
+    let cancel = AtomicBool::new(false);
+    for query in [
+        "Что в плане? REQUIRE_PREPARATION",
+        "Назови цель. REQUIRE_PREPARATION",
+    ] {
+        let mut launch = Launch::prepare(&db, &key, query, None, None, false, &cancel).unwrap();
+        let id = db
+            .begin_question(&key, query, None, None, None, false)
+            .unwrap();
+        db.bind_attempt(&key, id, &launch.attempt).unwrap();
+        launch
+            .run(&db, &key, id, &cancel, |event| {
+                if let Event::Delta(text) = event {
+                    db.append_delta(&key, id, &text).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        db.finish_turn(&key, id, "completed", None).unwrap();
+    }
+}
+
+#[test]
+fn cli_receives_only_the_selected_source_and_loses_it_after_unlink() {
+    use meetyai::knowledge::{EntryKind, MeetingContext, MeetingEntry, ProjectContext};
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = KnowledgeBase::open(dir.path().join("db"), "qa").unwrap();
+    configure_cli(&db, dir.path());
     db.save_context(
         "set",
         &ProjectContext {

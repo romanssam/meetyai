@@ -7,7 +7,7 @@ use tempfile::tempdir;
 #[test]
 fn upgrades_each_legacy_version_once_without_losing_stored_messages_or_notes() {
     let dir = tempdir().unwrap();
-    for version in 0..=3 {
+    for version in 0..=5 {
         let path = dir.path().join(format!("v{version}.sqlite"));
         let legacy = rusqlite::Connection::open(&path).unwrap();
         if version > 0 {
@@ -28,9 +28,25 @@ fn upgrades_each_legacy_version_once_without_losing_stored_messages_or_notes() {
                 VALUES(2,1,'Старая заметка','note','Заметка','Старая заметка',1);
                 INSERT INTO chat_dependencies VALUES(2,1)").unwrap();
         }
-        if version == 3 {
+        if version >= 3 {
             legacy
                 .execute_batch(include_str!("../src/knowledge/chat_access.sql"))
+                .unwrap();
+        }
+        if version >= 4 {
+            legacy
+                .execute_batch(include_str!("../src/knowledge/linked.sql"))
+                .unwrap();
+            legacy
+                .execute_batch(include_str!("../src/knowledge/work.sql"))
+                .unwrap();
+            legacy
+                .execute_batch(include_str!("../src/knowledge/recordings.sql"))
+                .unwrap();
+        }
+        if version >= 5 {
+            legacy
+                .execute_batch(include_str!("../src/knowledge/settings.sql"))
                 .unwrap();
         }
         drop(legacy);
@@ -50,7 +66,7 @@ fn upgrades_each_legacy_version_once_without_losing_stored_messages_or_notes() {
             assert_eq!(
                 raw.query_one("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
                     .unwrap(),
-                5
+                6
             );
         }
     }

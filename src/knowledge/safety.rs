@@ -5,7 +5,7 @@ pub fn credential_field(name: &str) -> bool {
         .replace(['-', '_', '.'], "");
     matches!(
         key.as_str(),
-        "auth" | "bearer" | "sessionid" | "sig" | "signature"
+        "auth" | "bearer" | "pwd" | "sessionid" | "sig" | "signature"
     ) || [
         "token",
         "apikey",
@@ -59,7 +59,7 @@ const MARKERS: &[&str] = &[
     "private-key",
 ];
 
-const FIELDS: &[&str] = &["token", "cookie"];
+const FIELDS: &[&str] = &["token", "cookie", "pwd"];
 
 pub fn check(text: &str) -> Result<(), String> {
     let lower = text.to_ascii_lowercase();

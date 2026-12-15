@@ -89,7 +89,7 @@ impl KnowledgeBase {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let group = group_id(&tx, &self.workspace, group)?;
         existing(tx.execute(
-            "UPDATE meetings SET group_id=?3 WHERE workspace=?1 AND key=?2",
+            "UPDATE meetings SET group_id=?3 WHERE workspace=?1 AND key=?2 AND phase<>'planned'",
             (&self.workspace, key, group),
         )?)?;
         tx.commit()?;
@@ -97,17 +97,7 @@ impl KnowledgeBase {
     }
 
     pub fn unlink_meeting(&self, key: &str) -> Result<()> {
-        existing(self.conn.execute("UPDATE meetings SET linked_id=NULL WHERE workspace=?1 AND key=?2 AND linked_id IS NOT NULL",
+        existing(self.conn.execute("UPDATE meetings SET linked_id=NULL WHERE workspace=?1 AND key=?2 AND linked_id IS NOT NULL AND phase<>'planned'",
             (&self.workspace,key))?)
-    }
-
-    pub fn delete_meeting(&self, key: &str) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        existing(tx.execute(
-            "DELETE FROM meetings WHERE workspace=?1 AND key=?2",
-            (&self.workspace, key),
-        )?)?;
-        tx.commit()?;
-        Ok(())
     }
 }

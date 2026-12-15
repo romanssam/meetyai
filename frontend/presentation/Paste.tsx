@@ -86,13 +86,13 @@ export function usePaste(key?: string, allow?: (origin: number) => boolean, scop
     if (choice?.source.evidenceId && allow && !allow(choice.source.evidenceId)) choose(undefined);
   }, [choice, allow]);
 
-  async function verify(text: string, confirm: () => void, fields = [text]) {
+  async function verify(text: string, confirm: () => void, fields = [text], editing?: string) {
     const current = version.current;
     check(true);
     try {
       for (const value of new Set(fields)) {
         if (!value.trim()) continue;
-        const source = await meetings.checkPaste(value, key);
+        const source = await meetings.checkPaste(value, key, editing);
         if (current !== version.current) return false;
         if (source) {
           ask({ text, confirm });
@@ -187,11 +187,14 @@ export function useSharedPaste() {
   function confirmedValues(...fields: string[]) {
     return fields.filter(value => value && confirmed.includes(value));
   }
-  async function verify(...fields: string[]) {
+  async function verifyPreparation(editing: string | undefined, ...fields: string[]) {
     for (const value of fields) {
-      if (value && !confirmed.includes(value) && !await transfer.verify(value, () => approve(value))) return false;
+      if (value && !confirmed.includes(value) && !await transfer.verify(value, () => approve(value), [value], editing)) return false;
     }
     return true;
   }
-  return { ...transfer, paste, verify, confirmedValues, reset: () => setConfirmed([]) };
+  function verify(...fields: string[]) {
+    return verifyPreparation(undefined, ...fields);
+  }
+  return { ...transfer, paste, verify, verifyPreparation, confirmedValues, reset: () => setConfirmed([]) };
 }

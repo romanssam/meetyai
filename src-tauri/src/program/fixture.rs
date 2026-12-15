@@ -99,6 +99,18 @@ fn main() {
     }
     let mut request = String::new();
     io::stdin().read_to_string(&mut request).unwrap();
+    if request.contains("REQUIRE_PREPARATION") {
+        for value in [
+            "Сверить сроки",
+            "План действий",
+            "Выбор даты",
+            "Кто отвечает?",
+            "https://docs.example.test/check",
+        ] {
+            assert!(request.contains(value));
+        }
+        assert!(!request.contains("NEVER_") && !request.contains("token=local"));
+    }
     if request.contains("REQUIRE_LINK") || request.contains("REQUIRE_EMPTY") {
         assert!(!request.contains("NEVER_"));
         assert_eq!(

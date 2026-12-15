@@ -11,6 +11,7 @@ use super::{Config, source_id};
 
 mod cleanup;
 pub(crate) mod handles;
+pub(crate) mod transcripts;
 
 pub(crate) use cleanup::{Cleanup, cleanup};
 
@@ -21,6 +22,13 @@ fn base() -> Result<PathBuf> {
         .filter(|v| !v.is_empty())
         .ok_or("Не найдена папка LOCALAPPDATA")?;
     Ok(PathBuf::from(local).join("meetyai").join("recordings"))
+}
+
+fn valid_session(directory: &str) -> bool {
+    directory
+        .strip_prefix("capture-")
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(ns, pid)| ns.parse::<u128>().is_ok() && pid.parse::<u32>().is_ok())
 }
 
 pub(super) fn create_directory(config: &Config) -> Result<Option<Directory>> {
@@ -63,7 +71,7 @@ impl Directory {
             "offline"
         };
         let name = format!("{kind}-{nanos}-{}", std::process::id());
-        let handle = root.directory(&name, true)?;
+        let handle = root.directory(&name, handles::Operation::Create)?;
         let path = base.join(&name);
         let owner = if let Some((db, meeting)) = owner {
             let identity = created_identity(&handle)?;
@@ -88,7 +96,7 @@ impl Directory {
     }
 
     fn file(&self, name: &str) -> Result<BufWriter<File>> {
-        let file = handles::track(&self.handle, name, true)?;
+        let file = handles::track(&self.handle, name, handles::Operation::Create)?;
         if let Some(owner) = &self.owner
             && owner
                 .db

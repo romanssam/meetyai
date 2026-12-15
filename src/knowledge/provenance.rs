@@ -22,6 +22,7 @@ fn pasted(
     meeting: Option<&str>,
     text: &str,
     repeating_question: bool,
+    editing: Option<i64>,
 ) -> Result<Option<(i64, String)>> {
     if text.trim().is_empty() {
         return Ok(None);
@@ -38,8 +39,14 @@ fn pasted(
              UNION ALL SELECT t.origin,t.message_id,t.meeting_id,t.owner_id,u.excerpt
                 FROM transfers t JOIN chat_messages u ON u.origin=t.origin AND u.excerpt IS NOT NULL
              UNION ALL SELECT 0,NULL,id,id,goal FROM meetings WHERE workspace=?1 AND goal<>''
+             UNION ALL SELECT 0,NULL,m.id,m.id,p.value FROM meetings m,json_each(m.preparation) p
+                WHERE m.workspace=?1 AND m.id IS NOT ?5 AND p.type='text' AND p.value<>''
+             UNION ALL SELECT 0,NULL,m.id,m.id,p.value FROM meetings m,json_each(m.preparation,'$.links') p
+                WHERE m.workspace=?1 AND m.id IS NOT ?5
+             UNION ALL SELECT 0,NULL,id,id,call_url FROM meetings WHERE workspace=?1 AND call_url IS NOT NULL
              UNION ALL SELECT 0,NULL,m.id,m.id,f.quote FROM meetings m
-                JOIN fragments f ON f.meeting_id=m.id WHERE m.workspace=?1 AND f.kind='prepared'
+                JOIN fragments f ON f.meeting_id=m.id WHERE m.workspace=?1 AND
+                    (f.kind='prepared' OR (f.anchor_source IS NOT NULL AND m.key IS NOT ?2))
          )
          SELECT DISTINCT CASE WHEN m.key IS NOT ?2 OR a.status IS NOT 'completed' THEN 0
              WHEN t.origin IN (SELECT origin FROM local_source_transfers) THEN -t.message_id
@@ -52,7 +59,7 @@ fn pasted(
             AND NOT (?3 AND m.key IS ?2 AND a.role IS 'user' AND t.body=?4)
          ORDER BY own DESC, origin DESC",
     )?;
-    let mut rows = stmt.query((workspace, meeting, repeating_question, text.trim()))?;
+    let mut rows = stmt.query((workspace, meeting, repeating_question, text.trim(), editing))?;
     while let Some(row) = rows.next()? {
         let body: String = row.get(1)?;
         if quotes_excerpt(text, &body) {
@@ -79,7 +86,15 @@ pub(super) fn require_choice(
     text: &str,
     question_mode: Option<&str>,
 ) -> Result<()> {
-    let Some((origin, _)) = pasted(conn, workspace, meeting, text, question_mode.is_some())? else {
+    let Some((origin, _)) = pasted(
+        conn,
+        workspace,
+        meeting,
+        text,
+        question_mode.is_some(),
+        None,
+    )?
+    else {
         return Ok(());
     };
     if question_mode == Some("legacy") && origin < 0 && conn.query_row(
@@ -96,7 +111,33 @@ pub(super) fn require_choice(
 
 impl KnowledgeBase {
     pub fn check_paste(&self, meeting: Option<&str>, text: &str) -> Result<Option<(i64, String)>> {
-        pasted(&self.conn, &self.workspace, meeting, text, false)
+        pasted(&self.conn, &self.workspace, meeting, text, false, None)
+    }
+
+    pub fn check_preparation_change(&self, key: &str, text: &str) -> Result<Option<(i64, String)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mid = tx
+            .query_row(
+                "SELECT id FROM meetings WHERE workspace=?1 AND key=?2",
+                (&self.workspace, key),
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or("Встреча недоступна.")?;
+        let source = pasted(&tx, &self.workspace, None, text, false, Some(mid))?;
+        tx.commit()?;
+        Ok(source)
+    }
+
+    pub(super) fn validate_preparation_changes(&self, id: i64, values: &[&str]) -> Result<()> {
+        for value in values {
+            if pasted(&self.conn, &self.workspace, None, value, false, Some(id))?.is_some() {
+                return Err(
+                    "Выберите источник вставки или подтвердите самостоятельный текст".into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_shared(

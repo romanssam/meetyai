@@ -15,10 +15,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_ID_INFO,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FileDispositionInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_STANDARD_INFO, FileDispositionInfo, FileIdInfo, FileStandardInfo,
+    GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::core::PWSTR;
@@ -66,22 +66,28 @@ impl Root {
         Ok(Self { parents })
     }
 
-    pub(super) fn directory(&self, name: &str, create: bool) -> Result<File> {
-        child(self.parents.last().unwrap(), name, true, create)
+    pub(super) fn directory(&self, name: &str, operation: Operation) -> Result<File> {
+        child(self.parents.last().unwrap(), name, true, operation)
     }
 }
 
-pub(super) fn track(parent: &File, name: &str, create: bool) -> Result<File> {
-    if !matches!(
-        name,
-        "system.wav" | "system.txt" | "microphone.wav" | "microphone.txt"
-    ) {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    child(parent, name, false, create)
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Operation {
+    Create,
+    Delete,
+    Read,
 }
 
-fn child(parent: &File, name: &str, directory: bool, create: bool) -> Result<File> {
+pub(super) fn track(parent: &File, name: &str, operation: Operation) -> Result<File> {
+    match name {
+        "system.txt" | "microphone.txt" => {}
+        "system.wav" | "microphone.wav" if operation != Operation::Read => {}
+        _ => return Err(ErrorKind::InvalidData.into()),
+    }
+    child(parent, name, false, operation)
+}
+
+fn child(parent: &File, name: &str, directory: bool, operation: Operation) -> Result<File> {
     if name.is_empty()
         || name.len() > 80
         || name.contains(['/', '\\', ':', '\0'])
@@ -103,10 +109,13 @@ fn child(parent: &File, name: &str, directory: bool, create: bool) -> Result<Fil
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         ..Default::default()
     };
-    let mut access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | DELETE;
-    if create && !directory {
-        access |= FILE_GENERIC_WRITE;
-    }
+    let access = FILE_READ_ATTRIBUTES
+        | SYNCHRONIZE
+        | match operation {
+            Operation::Read => FILE_GENERIC_READ,
+            Operation::Create if !directory => FILE_GENERIC_WRITE | DELETE,
+            Operation::Create | Operation::Delete => DELETE,
+        };
     let kind = if directory {
         FILE_DIRECTORY_FILE
     } else {
@@ -122,7 +131,11 @@ fn child(parent: &File, name: &str, directory: bool, create: bool) -> Result<Fil
             None,
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ,
-            if create { FILE_CREATE } else { FILE_OPEN },
+            if operation == Operation::Create {
+                FILE_CREATE
+            } else {
+                FILE_OPEN
+            },
             kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
             0,

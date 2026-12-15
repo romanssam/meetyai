@@ -10,5 +10,12 @@ commands.allow = ["get_settings", "save_settings", "check_codex", "login_codex",
 
 [[permission]]
 identifier = "allow-meetings"
-description = "Manage meeting cards, stream answers and read authorized sources."
-commands.allow = ["library", "open_meeting", "create_meeting", "save_context", "save_meeting", "open_evidence", "ask", "cancel_answer", "save_group", "delete_group", "move_meeting", "unlink_meeting", "delete_meeting", "retry_cleanup", "check_paste"]
+description = "Manage the local meeting calendar, stream answers and read authorized sources and transcripts."
+commands.allow = [
+    "library", "open_meeting", "create_meeting", "save_context", "save_meeting",
+    "open_evidence", "ask", "cancel_answer", "save_group", "delete_group", "move_meeting",
+    "unlink_meeting", "delete_meeting", "retry_cleanup", "check_paste",
+    "save_calendar", "calendar_range", "upcoming", "unfinished", "undated", "calendar_detail",
+    "reschedule", "unschedule", "activate", "finish", "open_meeting_link",
+    "transcript_tracks", "read_transcript"
+]

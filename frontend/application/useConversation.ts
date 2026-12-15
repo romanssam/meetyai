@@ -41,6 +41,8 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
   const [failure, setFailure] = useState<{ key: string; error: string; unconfirmed?: Draft }>();
   const [inputs, setInputs] = useState(() => new Map<string, Draft>());
   const active = useRef<Request | null>(null);
+  const visibleRoom = useRef(meeting);
+  useLayoutEffect(() => { visibleRoom.current = meeting; }, [meeting]);
   const key = meeting?.key;
   const origins = useMemo(() => linkedOrigins(meeting), [meeting]);
   function available(id: number) {
@@ -160,7 +162,9 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
         origin: question.origin, excerpt: question.excerpt, confirmedIndependent: typed && draft.confirmedIndependent,
       }, event => receive(request, event));
       if (active.current !== request) return;
-      const room = request.restricted ? await meetings.open(key) : result;
+      const current = visibleRoom.current;
+      const outOfDate = current?.key === key && current.revision > result.revision;
+      const room = request.restricted || outOfDate ? await meetings.open(key) : result;
       if (active.current !== request) return;
       const message = room.messages.at(-1);
       const { stream } = request;

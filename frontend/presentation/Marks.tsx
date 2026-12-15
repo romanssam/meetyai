@@ -1,4 +1,8 @@
 const paths = {
+  calendar: <><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4m8-4v4"/></>,
+  clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
+  video: <><rect x="2" y="6" width="13" height="12" rx="2"/><path d="m15 10 7-4v12l-7-4"/></>,
+  home: <path d="M3 10 12 3l9 7v10H3zM9 20v-7h6v7"/>,
   edit: <path d="m14 5 4-3 4 4-4 4M14 5l4 5-8 8-5 1 1-5zM11 4H3v18h17v-9"/>,
   copy: <><rect x="8" y="7" width="12" height="15" rx="1.5"/><path d="M15 4V2H4a1 1 0 0 0-1 1v13h2"/></>,
   layers: <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>,

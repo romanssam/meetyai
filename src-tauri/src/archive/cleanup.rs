@@ -5,7 +5,7 @@ use std::path::Path;
 use meetyai::knowledge::{KnowledgeBase, Recording};
 use serde::Serialize;
 
-use super::{base, handles};
+use super::{base, handles, valid_session};
 
 const UNKNOWN: &str =
     "У старых записей нет подтверждённого владельца. Они сохранены в папке записей.";
@@ -102,15 +102,10 @@ fn has_unregistered(db: &KnowledgeBase, path: &Path) -> meetyai::knowledge::Resu
 }
 
 fn remove_archive(root: &handles::Root, archive: &Recording) -> std::io::Result<()> {
-    let valid = archive
-        .directory
-        .strip_prefix("capture-")
-        .and_then(|name| name.split_once('-'))
-        .is_some_and(|(ns, pid)| ns.parse::<u128>().is_ok() && pid.parse::<u32>().is_ok());
-    if !valid {
+    if !valid_session(&archive.directory) {
         return Err(ErrorKind::InvalidData.into());
     }
-    let dir = match root.directory(&archive.directory, false) {
+    let dir = match root.directory(&archive.directory, handles::Operation::Delete) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         opened => opened?,
     };
@@ -119,7 +114,7 @@ fn remove_archive(root: &handles::Root, archive: &Recording) -> std::io::Result<
     }
     let mut failure = None;
     for (name, expected) in &archive.files {
-        let result = handles::track(&dir, name, false).and_then(|file| {
+        let result = handles::track(&dir, name, handles::Operation::Delete).and_then(|file| {
             if handles::identity(&file)? != *expected {
                 return Err(ErrorKind::InvalidData.into());
             }

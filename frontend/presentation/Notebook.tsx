@@ -9,7 +9,8 @@ import { Choice } from "./Choice";
 import { Dialog } from "./Dialog";
 import { usePaste } from "./Paste";
 import { Icon } from "./Marks";
-import { Materials } from "./StartMeeting";
+import { Materials } from "./PreparationFields";
+import { meetings } from "../infrastructure/meetings";
 import { time } from "./format";
 
 export function emptyEntry(kind: Addition["kind"] = "note"): Addition {
@@ -22,6 +23,12 @@ export function Notebook({ meeting, sources, draft, change, save, disabled, orig
   available: (id: number) => boolean;
 }) {
   const [source, choose] = useState("");
+  const [linkError, setLinkError] = useState("");
+  const preparation = meeting.preparation;
+  const details = [
+    ["Цель", preparation.goal], ["Описание", preparation.description],
+    ["Повестка", preparation.agenda], ["Вопросы", preparation.questions],
+  ].filter(([, text]) => text);
   const [expanded, toggle] = useState(false);
   const [separate, split] = useState<Addition>();
   const transfer = usePaste(meeting.key, available);
@@ -53,7 +60,7 @@ export function Notebook({ meeting, sources, draft, change, save, disabled, orig
         {entry.kind !== "prepared" && <Button className="icon-button" aria-label="Изменить" title="Изменить"
           disabled={!!draft.text || disabled} onClick={() => editor(entry)}><Icon name="edit" size={15}/></Button>}
       </div>
-      <p data-origin={entry.kind === "prepared" ? 0 : entry.origin}>{entry.quote}</p>
+      <p data-origin={entry.kind === "prepared" ? 0 : entry.origin ?? (entry.anchorSource ? 0 : undefined)}>{entry.quote}</p>
     </li>;
   }
   return <aside className="notebook">
@@ -64,7 +71,7 @@ export function Notebook({ meeting, sources, draft, change, save, disabled, orig
     <ul className="notes">{notes.map(item)}</ul>
     <form className="fields" data-active={!!draft.text || !isNote || expanded || editing || !!draft.origin}
       onSubmit={e => { e.preventDefault(); void save(); }}>
-      <Textarea ref={input} rows={1} aria-label={isNote ? "Текст заметки" : "Текст материала"} value={draft.text} data-origin={draft.origin}
+      <Textarea ref={input} rows={1} aria-label={isNote ? "Текст заметки" : "Текст материала"} value={draft.text} data-origin={draft.origin ?? (draft.anchorSource ? 0 : undefined)}
         placeholder={isNote ? "Добавить заметку…" : "Вставьте текст материала…"}
         onPaste={event => void transfer.paste(event, (text, confirmed, pasted) => {
           if (draft.origin) split({ ...emptyEntry(draft.kind), ...pasted });
@@ -115,16 +122,23 @@ export function Notebook({ meeting, sources, draft, change, save, disabled, orig
           }}>Сохранить отдельно</Button>
       </div>
     </Dialog>}
-    <Collapsible className="meeting-info">
+    <Collapsible className="meeting-info" defaultOpen={!!(details.length || preparation.links.length)}>
       <CollapsibleTrigger>Контекст встречи<Icon name="chevron" size={14}/></CollapsibleTrigger>
       <CollapsiblePanel>
+      {details.map(([label, text]) => <p key={label} data-origin={0}><strong>{label}</strong><br/>{text}</p>)}
+      {preparation.links.map((url, index) => <p key={url} data-origin={0}><Button className="link"
+        data-agent-confirm="Перейти к материалу в браузере" onClick={async () => {
+          setLinkError("");
+          try { await meetings.link(meeting, index); } catch { setLinkError("Не удалось открыть материал."); }
+        }}><Icon name="open" size={14}/>{url}</Button></p>)}
+      {linkError && <p role="alert">{linkError}</p>}
       {meeting.linkedKey ? <>
         <p>Чат «{meeting.linkedName}»</p>
         {meeting.goal && <Collapsible>
           <CollapsibleTrigger>Прежняя цель · вне запроса</CollapsibleTrigger>
           <CollapsiblePanel><p data-origin={0}>{meeting.goal}</p></CollapsiblePanel>
         </Collapsible>}
-      </> : <p data-origin={meeting.goal ? 0 : undefined}>{meeting.goal || "Без дополнительного контекста"}</p>}
+      </> : <p data-origin={meeting.goal ? 0 : undefined}>{meeting.goal || (details.length || preparation.links.length ? "" : "Без дополнительного контекста")}</p>}
       <ul className="notes">{materials.map(item)}</ul>
       <Materials sources={meeting.sources}/>
       <Collapsible>

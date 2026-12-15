@@ -7,22 +7,22 @@ default-run = "meetyai"
 
 [dependencies]
 hound = "3.5.1"
+jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 percent-encoding = "2"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "=0.11.3"
 sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"] }
-url = "2"
-
-[dev-dependencies]
 tempfile = "3"
+url = "2"
+uuid = "1"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "=0.28.0"
-windows = { version = "=0.62.2", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Win32_Security", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-sha2 = "=0.11.3"
 windows = { version = "=0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Threading"] }
 
 [workspace]

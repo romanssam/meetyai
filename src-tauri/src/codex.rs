@@ -136,6 +136,7 @@ impl Launch {
         confirm_cli: bool,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        db.validate_preparation(key).map_err(db_error)?;
         let mut prefs = settings::load(db)?;
         let previous = retry
             .map(|id| {

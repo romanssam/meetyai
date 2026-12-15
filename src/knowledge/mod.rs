@@ -1,3 +1,5 @@
+mod backup;
+mod calendar;
 mod cards;
 mod chat;
 mod groups;
@@ -13,6 +15,11 @@ use std::path::Path;
 
 use rusqlite::{Connection, Row, ToSql, TransactionBehavior, params};
 
+pub use calendar::{
+    Addition, CalendarDetail, CalendarInput, CalendarItem, CardInput, Color, CreateInput,
+    CreateIntent, DeleteIntent, Phase, Placement, Preparation, RelatedMeeting, Slot, Timing,
+    web_link,
+};
 pub use cards::{
     ContextSummary, EntryKind, MeetingCard, MeetingContext, MeetingEntry, MeetingSummary,
     ProjectContext,
@@ -82,12 +89,16 @@ impl KnowledgeBase {
         if workspace.trim().is_empty() {
             return Err("workspace key is empty".into());
         }
+        let path = path.as_ref();
         let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_one("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(0..=5).contains(&version) {
+        if !(0..=6).contains(&version) {
             return Err(format!("unsupported knowledge database version {version}").into());
+        }
+        if (1..=5).contains(&version) {
+            backup::before_calendar(path)?;
         }
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
@@ -105,6 +116,16 @@ impl KnowledgeBase {
         }
         if version < 5 {
             tx.execute_batch(include_str!("settings.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("calendar.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err("Ошибка связей в базе знаний. Обновление отменено.".into());
+            }
+            tx.execute_batch(
+                "SELECT rowid FROM fragment_fts WHERE fragment_fts MATCH 'probe' LIMIT 1;
+                 SELECT rowid FROM message_fts WHERE message_fts MATCH 'probe' LIMIT 1;",
+            )?;
         }
         tx.execute_batch(include_str!("rights.sql"))?;
         tx.commit()?;
@@ -187,7 +208,7 @@ impl KnowledgeBase {
     fn hits(&self, meeting: &str, clause: &str, value: &dyn ToSql) -> Result<Vec<Hit>> {
         let sql = format!(
             "SELECT v.* FROM meetings m JOIN permitted_fragments v
-             ON v.scope_id = m.id AND m.workspace = ?1 AND m.key = ?2 {clause}"
+             ON v.scope_id = m.id AND m.workspace = ?1 AND m.key = ?2 AND m.phase<>'planned' {clause}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         Ok(stmt

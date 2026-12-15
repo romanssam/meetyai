@@ -21,7 +21,7 @@ impl KnowledgeBase {
     ) -> Result<()> {
         let inserted = self.conn.execute(
             "INSERT INTO recording_archives(directory,identity,workspace,meeting_id)
-             SELECT ?3,?4,workspace,id FROM meetings WHERE workspace=?1 AND key=?2",
+             SELECT ?3,?4,workspace,id FROM meetings WHERE workspace=?1 AND key=?2 AND phase<>'planned'",
             params![self.workspace, meeting, directory, identity],
         )?;
         if inserted != 1 {
@@ -41,7 +41,8 @@ impl KnowledgeBase {
         let inserted = self.conn.execute(
             "INSERT INTO recording_files(directory,filename,identity)
              SELECT a.directory,?5,?6 FROM recording_archives a JOIN meetings m ON m.id=a.meeting_id
-             WHERE a.workspace=?1 AND m.workspace=?1 AND m.key=?2 AND a.directory=?3 AND a.identity=?4",
+             WHERE a.workspace=?1 AND m.workspace=?1 AND m.key=?2 AND a.directory=?3 AND a.identity=?4
+             AND m.phase<>'planned'",
             params![self.workspace, meeting, directory, directory_id, filename, identity],
         )?;
         if inserted != 1 {
@@ -59,12 +60,25 @@ impl KnowledgeBase {
     }
 
     pub fn pending_recordings(&self) -> Result<Vec<Recording>> {
+        self.recordings(None, None)
+    }
+
+    pub fn meeting_recordings(&self, key: &str, directory: Option<&str>) -> Result<Vec<Recording>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mid = super::chat::meeting_id(&tx, &self.workspace, key)?;
+        let records = self.recordings(Some(mid), directory)?;
+        tx.commit()?;
+        Ok(records)
+    }
+
+    fn recordings(&self, meeting: Option<i64>, directory: Option<&str>) -> Result<Vec<Recording>> {
         let mut query = self.conn.prepare(
             "SELECT a.directory,a.identity,f.filename,f.identity
              FROM recording_archives a LEFT JOIN recording_files f ON a.directory=f.directory
-             WHERE a.workspace=?1 AND a.meeting_id IS NULL ORDER BY a.directory,f.filename",
+             WHERE a.workspace=?1 AND a.meeting_id IS ?2 AND (?3 IS NULL OR a.directory=?3)
+             ORDER BY a.directory,f.filename",
         )?;
-        let mut rows = query.query([&self.workspace])?;
+        let mut rows = query.query((&self.workspace, meeting, directory))?;
         let mut archives: Vec<Recording> = Vec::new();
         while let Some(row) = rows.next()? {
             let directory: String = row.get(0)?;

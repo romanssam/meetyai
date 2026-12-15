@@ -1,203 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { createAgent } from "@ui-sdk/react/agent";
 import { choose } from "./choose";
-import type { Addition, Ask, Evidence, Library, Meeting, StreamEvent } from "../domain/meeting";
-import type { Agent, Server, Settings } from "../domain/settings";
-
-type Channel = { onmessage: (event: StreamEvent) => void };
-type Arguments = {
-  event?: string; handler: number;
-  confirmedValues?: string[];
-  settings: Settings; agent: Agent; server: Server; trusted: boolean;
-  key: string; name: string; groupKey: string | null; linkedKey: string | null; collapsed: boolean;
-  input: Ask; onEvent: Channel; entry: Addition; id: number; text: string; attempt: string;
-};
-
-declare global {
-  interface Window {
-    agent: ReturnType<typeof createAgent>;
-    approved?: boolean;
-    requestClose: () => Promise<void>;
-    destroyed: number;
-    windowActions: string[];
-    maximized: boolean;
-    failWindowAction?: boolean;
-    rooms: Meeting[];
-    savedSettings: Settings;
-    codexServers?: Server[];
-    failCheck?: boolean;
-    ambiguousText?: string;
-    checkedPrograms: string[];
-    confirmations: Record<string, string[] | undefined>;
-    copied?: { text: string; origin: string };
-    lastEntry?: Addition;
-    runs: { input: Ask; channel: Channel; finish: (meeting: Meeting) => void }[];
-  }
-}
-
-async function workspace(page: Page, url = "/") {
-  await page.setViewportSize({ width: 1260, height: 800 });
-  await page.addInitScript(() => {
-    window.runs = [];
-    window.checkedPrograms = [];
-    window.confirmations = {};
-    window.savedSettings = {
-      revision: 0, activeAgent: "codex", agents: [], servers: [], codex: { model: "", effort: "low", summary: "auto" },
-      audio: { model: "", lookback: 20, output: "", input: "", microphoneEnabled: false, saveAudio: false, saveTranscript: false },
-    };
-    const create = (key: string, name: string, groupKey: string | null, linkedKey: string | null): Meeting => ({
-      key, name, groupKey, linkedKey, linkedName: window.rooms?.find(item => item.key === linkedKey)?.name ?? null,
-      contextKey: "design", contextName: "Редизайн", goal: "", entries: [], sources: [], messages: [],
-    });
-    window.rooms = [create("a", "Обсуждение", null, null), create("c", "Обсуждение", null, null)];
-    const library: Library = {
-      groups: [], meetings: window.rooms, sources: [], cleanup: { pending: 0, warnings: [], retryable: false },
-      contexts: [{ key: "design", name: "Редизайн", text: "Скрытая повестка", goal: "Цель шаблона", sources: [] }],
-    };
-    const callbacks: Array<() => Promise<void>> = [];
-    const closeHandlers = new Set<number>();
-    Object.defineProperty(window, "isTauri", { value: true });
-    window.windowActions = [];
-    window.maximized = false;
-    window.destroyed = 0;
-    window.requestClose = async () => {
-      if (!closeHandlers.size) throw Error("Нет обработчика закрытия");
-      for (const id of [...closeHandlers]) await callbacks[id]();
-    };
-    Object.defineProperty(window, "__TAURI_EVENT_PLUGIN_INTERNALS__", { value: {
-      unregisterListener: (_event: string, id: number) => closeHandlers.delete(id),
-    } });
-    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {
-      transformCallback: (callback: (event: object) => Promise<void>) => callbacks.push(() => callback({})) - 1,
-      metadata: { currentWindow: { label: "main" } },
-      invoke: async (command: string, args: Arguments) => {
-        if (command === "plugin:event|listen") {
-          if (args.event === "tauri://close-requested") closeHandlers.add(args.handler);
-          return args.handler;
-        }
-        if (command === "plugin:window|is_maximized") return window.maximized;
-        if (command.startsWith("plugin:window|")) {
-          const action = command.slice("plugin:window|".length);
-          window.windowActions.push(action);
-          if (window.failWindowAction) throw Error("Действие недоступно");
-          if (action === "toggle_maximize") {
-            window.maximized = !window.maximized;
-            window.dispatchEvent(new Event("resize"));
-          }
-          if (action === "close") return window.requestClose();
-          if (action === "destroy") window.destroyed++;
-          return;
-        }
-        if (command.startsWith("plugin:")) return;
-        if (command === "devices") return { pageId: 7, inputs: [], outputs: [{ id: "out", name: "Тестовый выход" }] };
-        if (command === "get_settings") return structuredClone(window.savedSettings);
-        if (command === "library") return library;
-        const { key, name, groupKey, linkedKey, collapsed } = args;
-        window.confirmations[command] = args.confirmedValues;
-        const room = window.rooms.find(item => item.key === key)!;
-        switch (command) {
-          case "save_settings":
-            if (args.settings.audio.model === window.ambiguousText && !args.confirmedValues?.includes(args.settings.audio.model)) {
-              throw "Выберите источник вставки или подтвердите самостоятельный текст";
-            }
-            window.savedSettings = { ...args.settings, revision: args.settings.revision + 1 };
-            return structuredClone(window.savedSettings);
-          case "check_codex":
-            return { signedIn: true, models: [{ id: "test-1", efforts: ["low", "high"], defaultEffort: "low" }], servers: window.codexServers ?? [] };
-          case "inspect_agent": return { ...args.agent, fingerprint: "inspected" };
-          case "inspect_mcp": return { ...args.server, fingerprint: "inspected" };
-          case "check_agent":
-            if (!args.trusted) throw Error("Подтвердите запуск");
-            window.checkedPrograms.push(args.agent.path);
-            return { ...args.agent, fingerprint: "checked" };
-          case "check_mcp":
-            if (window.failCheck) throw Error("Сервер не отвечает");
-            if (args.server.kind !== "codex" && !args.trusted) throw Error("Подтвердите подключение");
-            return { ...args.server, version: "v1", fingerprint: args.server.kind === "codex" ? args.server.fingerprint : "checked",
-              tools: [{ name: "read_note", inputSchema: { type: "object" } }] };
-          case "open_meeting": return structuredClone(room);
-          case "open_evidence": {
-            const source = room.messages.flatMap(item => item.evidence).find(item => item.id === args.id);
-            if (!source) throw Error("Источник недоступен");
-            return source;
-          }
-          case "delete_meeting":
-            window.rooms.splice(window.rooms.indexOf(room), 1);
-            library.cleanup.pending = 1;
-            return { ...library };
-          case "retry_cleanup":
-            library.cleanup = { pending: 0, warnings: ["Старый файл сохранён. Владелец неизвестен."], retryable: false };
-            return { ...library };
-          case "ask":
-            if (args.input.text === window.ambiguousText && !args.input.confirmedIndependent) {
-              throw "Выберите источник вставки или подтвердите самостоятельный текст";
-            }
-            return new Promise<Meeting>(finish => window.runs.push({ input: args.input, channel: args.onEvent, finish }));
-          case "cancel_answer": {
-            const run = window.runs.at(-1)!;
-            if (key !== run.input.key || args.attempt !== run.input.attempt) throw Error("Попытка не найдена");
-            if (room.messages.at(-1)?.status === "restricted") {
-              run.finish(structuredClone(room));
-              return;
-            }
-            room.messages = [
-              { id: 1, role: "user", status: "completed", text: run.input.text, evidence: [] },
-              { id: 2, role: "assistant", status: "interrupted", text: "Первая часть", evidence: [],
-                attempt: { agent: window.savedSettings.activeAgent, model: null, effort: null, summary: null, fingerprint: "qa",
-                  manual: !!run.input.tool, tool: run.input.tool ? { serverKey: run.input.tool.serverKey,
-                    version: run.input.tool.version, tool: run.input.tool.name } : null } },
-            ];
-            run.finish(structuredClone(room));
-            return;
-          }
-          case "create_meeting": {
-            const next = create("b", name, groupKey, linkedKey);
-            if ((args.text == null) === (linkedKey == null)) throw Error("Нужен один контекст");
-            next.goal = args.text ?? "";
-            window.rooms.push(next);
-            return next;
-          }
-          case "save_group": {
-            const found = library.groups.find(group => group.key === key);
-            if (found) Object.assign(found, { name, collapsed });
-            else library.groups.push({ key: "group-" + library.groups.length, name, collapsed });
-            return { ...library };
-          }
-          case "move_meeting":
-            room.groupKey = groupKey;
-            return { ...library };
-          case "delete_group":
-            library.groups = library.groups.filter(group => group.key !== key);
-            for (const item of window.rooms) if (item.groupKey === key) item.groupKey = null;
-            return { ...library };
-          case "unlink_meeting":
-            room.linkedKey = room.linkedName = null;
-            return { ...room };
-          case "check_paste": return args.text.includes("Внешний фрагмент") || window.rooms.some(item => item.goal && item.goal === args.text)
-            ? { evidenceId: 0, meetingName: "Недоступный чат" } : args.text.includes("проверим кнопки")
-            ? { evidenceId: 90, meetingName: "Протокол" } : null;
-          case "save_meeting": {
-            if (args.entry.text === window.ambiguousText && !args.entry.confirmedIndependent) {
-              throw "Выберите источник вставки или подтвердите самостоятельный текст";
-            }
-            window.lastEntry = args.entry;
-            const { key, kind, text, origin, anchorSource, timeMs } = args.entry;
-            room.entries.push({ id: room.entries.length + 1, key, kind, quote: text, origin, anchorSource, timeMs });
-            return structuredClone(room);
-          }
-          default: throw Error(command);
-        }
-      },
-    } });
-  });
-  await page.goto(url);
-}
+import type { Evidence } from "../domain/meeting";
+import type { Server } from "../domain/settings";
+import { workspace } from "./workspace";
 
 test("агент видит поля встречи, заполняет их и запрашивает подтверждение создания", async ({ page }) => {
   await workspace(page, "/frontend/tests/agent.html");
   await expect(page.getByLabel("Название встречи")).toBeVisible();
   const fields = await page.evaluate(() => window.agent.snapshot().filter(item => !item.offPage));
-  expect(fields.filter(item => !item.label)).toEqual([]);
+  expect(fields.filter(item => item.component !== "closed" && !item.label)).toEqual([]);
   expect(fields.map(item => item.label)).toEqual(expect.arrayContaining([
     "Название встречи", "Группа", "Текст контекста", "Начать встречу",
   ]));
@@ -399,7 +210,7 @@ test("агент меняет черновики, но отправка, сох�
   expect(selected.ok, selected.error?.message).toBe(true);
   await expect(output).toHaveText("Тестовый выход");
   await expect(page.getByRole("button", { name: "Начать", exact: true })).toBeEnabled();
-  await blocked("Начать");
+  await blocked("Источники звука > Начать");
   await page.getByRole("button", { name: "Настройки", exact: true }).click();
   await page.getByRole("tab", { name: "Звук" }).click();
   const duration = page.getByRole("combobox", { name: "Длительность выделения" });
@@ -490,9 +301,13 @@ test("группа и связь с одним из одноимённых ча�
   await button("Начать встречу").click();
   await expect(page.getByRole("heading", { name: "Дизайн" })).toBeVisible();
   await expect(button("Снять связь")).toBeVisible();
-  await expect(page.getByText(/Скрытая повестка|Черновик/)).toHaveCount(0);
+  await expect(page.getByText(/Скрытая повестка/)).toHaveCount(0);
+  await expect(page.locator(".meeting-info")).toContainText("Черновик");
+  expect(await page.evaluate(() => window.rooms.at(-1))).toMatchObject({ linkedKey: "a", preparation: { agenda: "Черновик" } });
   await button("Свернуть группу Проект").click();
   await expect(button("Меню чата Дизайн")).toBeHidden();
+  await expect(page.locator(".room-meta")).toContainText("Проект");
+  await expect(page.locator(".room-meta")).toContainText("Редизайн");
   await button("Развернуть группу Проект").click();
   await button("Меню группы Проект").click();
   await button("Переименовать").click();
@@ -1243,7 +1058,7 @@ test("отзыв доступа сбрасывает правку сохранё
   await expect(page.getByRole("button", { name: "Сохранить заметку" })).toBeDisabled();
 });
 
-test("область поиска не заполняет текст, при смене контекста сохраняется повестка и отправляется только активное поле", async ({ page }) => {
+test("область поиска не заполняет текст, снятие связи до запуска сохраняет повестку", async ({ page }) => {
   await workspace(page);
   await page.getByLabel("Название встречи").fill("Текстовая встреча");
   await choose(page, "Где искать материалы", "Редизайн");
@@ -1253,12 +1068,12 @@ test("область поиска не заполняет текст, при с�
   await page.getByRole("button", { name: "Связать с чатом", exact: true }).click();
   await page.getByLabel("Связать с чатом").fill("Обсу");
   await page.getByRole("option", { name: /Обсуждение · a/ }).click();
-  await page.getByRole("button", { name: "Вернуться к тексту", exact: true }).click();
+  await page.getByRole("button", { name: "Без связи с чатом", exact: true }).click();
   await expect(page.getByLabel("Текст контекста")).toHaveValue("Цель шаблона\n\nСкрытая повестка");
   await page.getByLabel("Текст контекста").fill("Собственная цель");
   await page.getByRole("button", { name: "Начать встречу" }).click();
   await expect(page.getByRole("heading", { name: "Текстовая встреча" })).toBeVisible();
-  expect(await page.evaluate(() => window.rooms.at(-1))).toMatchObject({ goal: "Собственная цель", linkedKey: null });
+  expect(await page.evaluate(() => window.rooms.at(-1))).toMatchObject({ preparation: { agenda: "Собственная цель" }, linkedKey: null });
 });
 
 test("повтор заготовки и ручная правка имени требуют подтверждения точных значений", async ({ page }) => {

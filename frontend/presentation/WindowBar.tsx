@@ -3,7 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Button } from "@ui-sdk/react/button";
 
-export function WindowBar({ children }: { children?: ReactNode }) {
+export function WindowBar({ children, tools }: { children?: ReactNode; tools?: ReactNode }) {
   const [app] = useState(() => isTauri() ? getCurrentWindow() : null);
   const [maximized, setMaximized] = useState(false);
   const [error, setError] = useState("");
@@ -40,6 +40,7 @@ export function WindowBar({ children }: { children?: ReactNode }) {
       <span title={error}>Не удалось выполнить действие с окном</span>
       <Button className="link" onClick={() => setError("")}>Скрыть</Button>
     </div>}
+    {tools}
     <div className="window-actions">
       <Button aria-label="Свернуть окно" title="Свернуть" disabled={!app} onClick={() => run("minimize")}>
         <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" stroke="currentColor">
