@@ -4,7 +4,7 @@ import { useConversation, type Conversation } from "../application/useConversati
 import { useCaptureSession } from "../application/useCaptureSession";
 import type { Settings } from "../domain/settings";
 import { preferences } from "../infrastructure/settings";
-import { SettingsPage } from "./SettingsPage";
+import { SettingsPage, type SettingsSection } from "./SettingsPage";
 import type { ReadingPosition } from "../application/useReadingPosition";
 import { needsOriginChoice, type Addition, type Library, type Meeting, type NewMeeting, type Summary } from "../domain/meeting";
 import { meetings } from "../infrastructure/meetings";
@@ -21,12 +21,12 @@ import { phaseName } from "./format";
 
 type Navigate = (action: () => void) => void;
 
-function Room({ meeting, sources, update, register, unlink, chat, loading, position, settings, editing, setCapturing, openMcp }: {
+function Room({ meeting, sources, update, register, unlink, chat, loading, position, settings, editing, setCapturing, openMcp, openProfile }: {
   meeting: Meeting; sources: string[]; update: (room: Meeting) => void;
   register: (guard: Navigate | null) => void; unlink: () => Promise<void>;
   chat: Conversation; loading: boolean; openMcp: () => void;
   position: ReadingPosition;
-  settings: Settings; editing: boolean; setCapturing: (active: boolean) => void;
+  settings: Settings; editing: boolean; setCapturing: (active: boolean) => void; openProfile: () => void;
 }) {
   const [draft, change] = useState(emptyEntry);
   const [unconfirmed, ask] = useState<Addition>();
@@ -114,7 +114,7 @@ function Room({ meeting, sources, update, register, unlink, chat, loading, posit
     {error && <div className="room-error" role="alert">{error}<button className="icon-button" onClick={() => setError("")}><Icon name="close"/></button></div>}
     <div className={`room-body view-${view}`}>
       <Chat meetingKey={meeting.key} meetingName={meeting.name} chat={chat} position={position} settings={settings}
-        refresh={refresh} saving={saving || loading || chat.blocked} openMcp={openMcp}/>
+        refresh={refresh} saving={saving || loading || chat.blocked} openMcp={openMcp} openProfile={openProfile}/>
       <Notebook meeting={meeting} draft={draft} origins={chat.origins} available={chat.available}
         change={change} sources={sources} save={save} disabled={saving || busy}/>
       {view === "transcript" && <Studio capture={capture} embedded disabled={busy || saving || chat.blocked}
@@ -146,7 +146,7 @@ export function Workspace() {
   const [formId, setFormId] = useState(0);
   const [group, setGroup] = useState<string>();
   const [settings, configure] = useState<Settings>();
-  const [editing, edit] = useState<{ initial: Settings; section: "Codex" | "MCP-серверы" }>();
+  const [editing, edit] = useState<{ initial: Settings; section: SettingsSection }>();
   const [capturing, setCapturing] = useState(false);
   const guard = useRef<Navigate | null>(null);
   const positions = useRef(new Map<string, ReadingPosition>());
@@ -169,7 +169,7 @@ export function Workspace() {
     } catch (cause) { setError(String(cause)); }
   }
   useEffect(() => { void initialize(); }, []);
-  async function settingsPage(section: "Codex" | "MCP-серверы" = "Codex") {
+  async function settingsPage(section: SettingsSection = "Codex") {
     toggle(false);
     if (capturing || chat.pending || chat.blocked) {
       setError("Перед изменением настроек остановите захват и дождитесь ответа или отмените его.");
@@ -299,6 +299,7 @@ export function Workspace() {
       {error && <div role="alert" className="room-error">{error}<button className="icon-button" aria-label="Закрыть ошибку" onClick={() => setError("")}><Icon name="close"/></button></div>}
       {active ? <Room key={active.key} meeting={active} sources={library.sources} update={update} unlink={unlink}
         chat={chat} settings={settings} editing={!!editing} setCapturing={setCapturing} openMcp={() => void settingsPage("MCP-серверы")}
+        openProfile={() => void settingsPage(settings.activeAgent === "codex" ? "Codex" : "Агенты")}
         position={position(active.key)} loading={loading} register={handler => { guard.current = handler; }}/>
         : <StartMeeting key={formId} initialGroup={group} library={library} refresh={refresh} busy={loading} start={data => void navigate(undefined, data)}/>}
     </div>

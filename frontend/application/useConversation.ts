@@ -3,6 +3,7 @@ import type { Selection } from "../domain/capture";
 import type { Ask, Evidence, Meeting, Message, StreamEvent, WorkStep } from "../domain/meeting";
 import { meetings } from "../infrastructure/meetings";
 import { linkedOrigins, needsOriginChoice } from "../domain/meeting";
+import { AnswerStream } from "./AnswerStream";
 
 type Pending = {
   key: string;
@@ -21,16 +22,22 @@ type Request = {
   attempt: string;
   key: string;
   linkedKey: string | null;
-  text: string;
+  stream: AnswerStream;
   frame?: number;
   cancelled?: boolean;
   restricted?: boolean;
 };
 
 type Draft = Pick<Ask, "text" | "origin" | "excerpt" | "confirmedIndependent" | "continuation">;
+type Tail = { key: string; linkedKey: string | null; message: Message; stream: AnswerStream; text: string };
+
+function reducedMotion() {
+  return matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
 
 export function useConversation(meeting: Meeting | undefined, update: (next: Meeting) => void) {
   const [running, setRunning] = useState<Pending | null>(null);
+  const [tail, setTail] = useState<Tail>();
   const [failure, setFailure] = useState<{ key: string; error: string; unconfirmed?: Draft }>();
   const [inputs, setInputs] = useState(() => new Map<string, Draft>());
   const active = useRef<Request | null>(null);
@@ -45,6 +52,22 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
     ? { ...currentDraft, origin: null, excerpt: null } : currentDraft;
   const pending = running?.key === key ? running : null;
   const previous = meeting?.messages.at(-1);
+  const reveal = !running && tail && tail.key === key && tail.message === previous
+    && previous.status === "completed" && previous.text === tail.stream.text
+    ? { id: previous.id, text: tail.text } : undefined;
+  useLayoutEffect(() => {
+    if (!tail) return;
+    if (!reveal) return setTail(undefined);
+    const frame = requestAnimationFrame(() => {
+      const text = tail.stream.advance(performance.now(), reducedMotion());
+      setTail(text === tail.message.text ? undefined : { ...tail, text });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [tail, reveal?.id]);
+  useLayoutEffect(() => () => {
+    if (active.current?.frame != null) cancelAnimationFrame(active.current.frame);
+    active.current = null;
+  }, []);
   const suggestion = !pending && previous?.role === "assistant" && previous.hasDependencies && previous.status === "completed"
     ? previous.id : null;
   const continuation = draft.continuation === undefined ? suggestion : draft.continuation;
@@ -70,6 +93,7 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
   function forget(owner: string, deleted = false) {
     const request = active.current;
     if (request && (request.key === owner || (deleted && request.linkedKey === owner))) release(request);
+    setTail(current => current && (current.key === owner || (deleted && current.linkedKey === owner)) ? undefined : current);
     if (deleted) setInputs(current => {
       const next = new Map(current);
       next.delete(owner);
@@ -83,7 +107,7 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
     const apply = (fn: (pending: Pending) => Pending) => setRunning(current => current && fn(current));
     if (event.type === "restricted") {
       request.restricted = true;
-      request.text = "";
+      request.stream = new AnswerStream();
       if (request.frame != null) cancelAnimationFrame(request.frame);
       apply(current => ({ ...current, restricted: true, answer: "", preview: undefined, steps: [], evidence: [] }));
       return;
@@ -99,26 +123,19 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
       steps[index < 0 ? steps.length : index] = step;
       return { ...current, steps };
     });
-    const first = !request.text;
-    request.text += event.text;
-    if (first || matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      const answer = request.text;
-      apply(current => ({ ...current, answer }));
-      return;
-    }
+    if (!event.text) return;
+    const stream = request.stream;
+    stream.append(event.text, performance.now());
     if (request.frame != null) return;
-    let visible = request.text.length - event.text.length;
     function paint() {
       request.frame = undefined;
       if (active.current !== request || request.cancelled || request.restricted) return;
-      const rest = request.text.length - visible;
-      visible += Math.min(rest, Math.max(12, Math.ceil(rest / 4), rest - 320));
-      if (/[\uD800-\uDBFF]/.test(request.text[visible - 1])) visible++;
-      const answer = request.text.slice(0, visible);
-      apply(current => ({ ...current, answer }));
-      if (visible < request.text.length) request.frame = requestAnimationFrame(paint);
+      const answer = stream.advance(performance.now(), reducedMotion());
+      apply(current => current.answer === answer ? current : { ...current, answer });
+      if (answer !== stream.text) request.frame = requestAnimationFrame(paint);
     }
-    request.frame = requestAnimationFrame(paint);
+    if (reducedMotion()) paint();
+    else request.frame = requestAnimationFrame(paint);
   }
 
   async function send(speech?: Selection, retry?: number, tool?: Ask["tool"], confirmCliRetry?: boolean) {
@@ -126,7 +143,7 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
     if (!meeting || !key || active.current || (!text && !retry && !draft.excerpt)) return;
     const typed = !speech && !retry;
     if (typed && staleContinuation) return;
-    const request: Request = { key, attempt: crypto.randomUUID(), linkedKey: meeting.linkedKey, text: "" };
+    const request: Request = { key, attempt: crypto.randomUUID(), linkedKey: meeting.linkedKey, stream: new AnswerStream() };
     active.current = request;
     const question: Message = {
       id: -1, role: "user", text, evidence: [], status: "completed",
@@ -144,7 +161,14 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
       }, event => receive(request, event));
       if (active.current !== request) return;
       const room = request.restricted ? await meetings.open(key) : result;
-      if (active.current === request) update(room);
+      if (active.current !== request) return;
+      const message = room.messages.at(-1);
+      const { stream } = request;
+      if (message?.role === "assistant" && message.status === "completed" && message.text === stream.text
+        && stream.visible !== stream.text && !request.cancelled && !request.restricted && !reducedMotion()) {
+        setTail({ key, linkedKey: request.linkedKey, message, stream, text: stream.visible });
+      }
+      update(room);
     } catch (cause) {
       if (active.current !== request) return;
       const unconfirmed = typed && !tool && needsOriginChoice(cause, draft) ? draft : undefined;
@@ -169,7 +193,8 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
     if (!request || key !== request.key || request.cancelled || request.restricted) return;
     request.cancelled = true;
     if (request.frame != null) cancelAnimationFrame(request.frame);
-    setRunning(current => current && { ...current, answer: request.text, cancelling: true, status: "Отменяем…" });
+    const answer = request.stream.finish();
+    setRunning(current => current && { ...current, answer, cancelling: true, status: "Отменяем…" });
     try {
       await meetings.cancel(key, request.attempt);
     } catch (cause) {
@@ -197,7 +222,7 @@ export function useConversation(meeting: Meeting | undefined, update: (next: Mee
     messages.push({ id: -2, role: "assistant", text: pending.answer, status: "streaming", evidence: pending.evidence, steps: pending.steps });
   }
   return {
-    messages, pending, blocked: !!running && !pending, error: failure && failure.key === key ? failure.error : "",
+    messages, pending, reveal, blocked: !!running && !pending, error: failure && failure.key === key ? failure.error : "",
     needsConfirmation: !pending && failure?.key === key && failure?.unconfirmed === draft,
     dismissError: () => setFailure(undefined),
     draft, change, origins, available, continuation, suggestion, staleContinuation, send, cancel, forget,

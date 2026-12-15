@@ -1,0 +1,35 @@
+.answer-text { min-width: 0; overflow-wrap: anywhere; }
+.answer-text :where(h1,h2,h3,h4,h5,h6,p,ul,ol,li,pre,blockquote,hr) { margin: 0; }
+.answer-text > * + *, .answer-text :is(li,blockquote) > p + p { margin-top: .75em; }
+.answer-text :is(h1,h2,h3,h4,h5,h6) { font-weight: 650; letter-spacing: -.02em; line-height: 1.32; }
+.answer-text h1 { font-size: 1.4em; }
+.answer-text h2 { font-size: 1.24em; }
+.answer-text h3 { font-size: 1.1em; }
+.answer-text :is(h4,h5,h6) { font-size: 1em; }
+.answer-text > * + :is(h1,h2,h3,h4,h5,h6) { margin-top: 1.2em; }
+.answer-text > :is(h1,h2,h3,h4,h5,h6) + * { margin-top: .45em; }
+.answer-text strong { font-weight: 650; }
+.answer-text p { white-space: pre-wrap; }
+.answer-text p br { display: none; }
+.answer-text hr { height: 1px; background: var(--line); border: 0; }
+.answer-text blockquote { white-space: normal; border-inline-start: 3px solid var(--line); padding-inline-start: .9em; color: var(--muted); }
+.answer-text :is(ul,ol) { list-style: revert; padding-inline-start: 1.5em; }
+.answer-text li { padding-inline-start: .2em; }
+.answer-text li::marker { color: var(--muted); }
+.answer-text li + li, .answer-text li > :is(ul,ol) { margin-top: .25em; }
+.answer-text .task-list-item { list-style: none; }
+.answer-text .task-list-item input { margin-inline: -1.55em .4em; accent-color: var(--accent); }
+.answer-text code { font: .88em/1.55 var(--mono); background: #8080801a; padding: .12em .32em; border-radius: 4px; }
+.answer-text pre, .markdown-table {
+  max-width: 100%; overflow-x: auto; scrollbar-width: thin; border: 1px solid var(--line); border-radius: 10px;
+}
+.answer-text pre { tab-size: 2; white-space: pre; padding: 12px 15px; background: var(--panel); }
+.answer-text pre code { display: block; background: none; padding: 0; }
+.markdown-table table { width: 100%; border-collapse: collapse; font-size: .92em; text-align: start; }
+.markdown-table :is(th,td) { padding: .5em .8em; vertical-align: top; text-align: inherit; overflow-wrap: normal; }
+.markdown-table th { background: var(--panel); font-weight: 600; }
+.markdown-table td { border-top: 1px solid var(--line); }
+.answer-text.typing > p:last-child::after {
+  content: ""; display: inline-block; margin-left: .18em; width: 2px; height: .9em;
+  vertical-align: -.08em; background: var(--accent);
+}

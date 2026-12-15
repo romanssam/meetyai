@@ -50,12 +50,3 @@ export function SoundWave() {
       d="M5 34v2m10-9v16m10-22v28m10-18v8m10-14v20m10-31v42M65 6v58m10-38v18m10-24v30m10-37v44m10-30v16m10-12v8m10-18v28m10-33v38m10-28v18m10-11v4"/>
   </svg>;
 }
-
-export function EmptyMark() {
-  return <svg className="empty-mark" width="92" height="70" viewBox="0 0 92 70" fill="none" aria-hidden="true">
-    <path d="M6 19v-6h7m66 0h7v6M6 52v6h7m66 0h7v-6" stroke="#D1CCC1" strokeWidth="1.5"/>
-    <path d="M24 18h40a3 3 0 0 1 3 3v28a3 3 0 0 1-3 3H38l-9 7v-7h-5a3 3 0 0 1-3-3V21a3 3 0 0 1 3-3Z" fill="#EADDC3" transform="rotate(-7 44 36)"/>
-    <path d="M29 13h39a3 3 0 0 1 3 3v29a3 3 0 0 1-3 3H46l-10 8v-8h-7a3 3 0 0 1-3-3V16a3 3 0 0 1 3-3Z" fill="#FFFEFB" stroke="#77766D" strokeWidth="1.5"/>
-    <path d="M35 24h26M35 30h19" stroke="#85847B" strokeWidth="2" strokeLinecap="round"/><path d="M35 37h10" stroke="#C08B28" strokeWidth="3" strokeLinecap="round"/>
-  </svg>;
-}

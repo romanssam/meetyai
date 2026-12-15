@@ -1,82 +1,96 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, useMemo } from "react";
+import Markdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import type { Parent, RootContent } from "hast";
+import type { Root } from "mdast";
+import { Button } from "@ui-sdk/react/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
 import type { Evidence, WorkStep } from "../domain/meeting";
 import { Icon } from "./Marks";
+import "../markdown.css";
 
 type Links = { evidence: Evidence[]; open: (id: number) => void };
+const Sources = createContext<Links | null>(null);
 
-function inline(text: string, { evidence, open }: Links) {
-  return text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\[\]\n]+\]\([^\s)]+\)|\[\d+\])/g).map((part, index) => {
-    if (index % 2 === 0) return part;
-    if (part.startsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
-    if (part.startsWith("`")) return <code key={index}>{part.slice(1, -1)}</code>;
-    const link = /^\[(.+)\]\((.+)\)$/.exec(part);
-    const item = link
-      ? evidence.find(source => source.link === link[2] && /^https?:\/\//i.test(link[2]))
-      : evidence.find(source => part === "[" + source.number + "]");
-    if (!item) return link ? link[1] : part;
-    return <button className="cite" key={index} onClick={() => open(item.id)} title={item.title}>{link ? link[1] : part}</button>;
-  });
+function numericNotes() {
+  return (tree: Root) => {
+    tree.children = tree.children.map(node => {
+      if (node.type !== "definition" || !/^\d+$/.test(node.identifier) || /^https?:\/\//i.test(node.url)) return node;
+      return { type: "paragraph", children: [{ type: "text", value: "[" + node.identifier + "]: " + node.url + (node.title ? " " + node.title : "") }] };
+    });
+  };
 }
 
-const bullet = /^\s*([-*+]|\d+[.)])\s+(.*)/;
-const fence = /^\s*```/;
+function sourceAddress(url?: string | null) {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  try { return new URL(url).href; }
+  catch { return; }
+}
+
+function numberedSources() {
+  return function visit(parent: Parent) {
+    parent.children = parent.children.flatMap<RootContent>(node => {
+      if (node.type === "element" && !["a", "code", "pre"].includes(node.tagName)) visit(node);
+      if (node.type !== "text" || !node.value.includes("[")) return node;
+      return node.value.split(/(\[\d+\])/).map<RootContent>((value, index) => {
+        const text = { type: "text" as const, value };
+        return index % 2 === 0 ? text : {
+          type: "element", tagName: "a", properties: { citation: value }, children: [text],
+        };
+      });
+    });
+  };
+}
+
+const components: Components = {
+  a: function SourceLink({ node, href, children }) {
+    const links = useContext(Sources);
+    const citation = node?.properties.citation;
+    const address = sourceAddress(href);
+    const source = links?.evidence.find(item => citation
+      ? citation === "[" + item.number + "]"
+      : address && address === sourceAddress(item.link));
+    if (!links || !source) return children;
+    return <Button className="cite" onClick={() => links.open(source.id)} title={source.title}
+      pendingAnnouncement="Открываем источник">{children}</Button>;
+  },
+  img: ({ alt }) => alt,
+  table: ({ children }) => <div className="markdown-table"><table>{children}</table></div>,
+};
 
 export function AnswerText({ text, streaming, ...links }: Links & { text: string; streaming: boolean }) {
-  const lines = text.split(/\r?\n/);
-  const blocks: ReactNode[] = [];
-  for (let i = 0; i < lines.length;) {
-    const start = i;
-    const line = lines[i++];
-    if (!line.trim()) continue;
-    if (fence.test(line)) {
-      const code = [];
-      while (i < lines.length && !fence.test(lines[i])) code.push(lines[i++]);
-      i++;
-      blocks.push(<pre key={start}><code>{code.join("\n")}</code></pre>);
-      continue;
-    }
-    const first = bullet.exec(line);
-    if (first) {
-      const ordered = /^\d/.test(first[1]);
-      const items = [first[2]];
-      while (i < lines.length) {
-        const next = bullet.exec(lines[i]);
-        if (!next || /^\d/.test(next[1]) !== ordered) break;
-        items.push(next[2]);
-        i++;
-      }
-      const content = items.map((item, index) => <li key={index}>{inline(item, links)}</li>);
-      blocks.push(ordered ? <ol start={parseInt(first[1], 10)} key={start}>{content}</ol> : <ul key={start}>{content}</ul>);
-      continue;
-    }
-    const paragraph = [line];
-    while (i < lines.length && lines[i].trim() && !fence.test(lines[i]) && !bullet.test(lines[i])) paragraph.push(lines[i++]);
-    blocks.push(<p key={start}>{inline(paragraph.join("\n"), links)}</p>);
-  }
-  return <div className={streaming ? "answer-text typing" : "answer-text"}>{blocks}</div>;
+  const content = useMemo(() =>
+    <Markdown components={components} remarkPlugins={[remarkGfm, numericNotes]} rehypePlugins={[numberedSources]}>
+      {text}
+    </Markdown>, [text]);
+  return <div className={streaming ? "answer-text typing" : "answer-text"}>
+    <Sources value={links}>{content}</Sources>
+  </div>;
 }
 
 const labels = { running: "Выполняется", completed: "Готово", error: "Ошибка", interrupted: "Прервано" };
 
 export function WorkHistory({ steps = [], evidence, open }: Links & { steps?: WorkStep[] }) {
-  return <details className="work-history">
-    <summary><Icon name="chevron" size={15}/><span>Ход работы</span></summary>
-    {!steps.length && <small>Событий пока нет.</small>}
-    <ol>{steps.map(step => <li key={step.id}>
-      <div className="step-heading">
-        {step.kind === "tool" && <strong>{step.server && <span>{step.server} · </span>}{step.tool}</strong>}
-        {step.kind === "summary" && <strong>Сводка Codex</strong>}
-        <span className={"step-" + step.status}>{labels[step.status]}</span>
-        {step.durationMs != null && <time>{step.durationMs} мс</time>}
-      </div>
-      {step.params && <code>{step.params}</code>}
-      {step.detail && <p>{step.detail}</p>}
-      {step.evidenceIds.map((id, index) => {
-        const item = evidence.find(source => source.id === id);
-        return <button className="link" key={id} onClick={() => open(id)}>
-          {item ? "Источник [" + item.number + "]" : "Источник " + (index + 1)} <Icon name="open" size={13}/>
-        </button>;
-      })}
-    </li>)}</ol>
-  </details>;
+  return <Collapsible className="work-history">
+    <CollapsibleTrigger><Icon name="chevron" size={15}/><span>Ход работы</span></CollapsibleTrigger>
+    <CollapsiblePanel>
+      {!steps.length && <small>Событий пока нет.</small>}
+      <ol>{steps.map(step => <li key={step.id}>
+        <div className="step-heading">
+          {step.kind === "tool" && <strong>{step.server && <span>{step.server} · </span>}{step.tool}</strong>}
+          {step.kind === "summary" && <strong>Сводка Codex</strong>}
+          <span className={"step-" + step.status}>{labels[step.status]}</span>
+          {step.durationMs != null && <time>{step.durationMs} мс</time>}
+        </div>
+        {step.params && <code>{step.params}</code>}
+        {step.detail && <p>{step.detail}</p>}
+        {step.evidenceIds.map((id, index) => {
+          const item = evidence.find(source => source.id === id);
+          return <Button className="link" key={id} onClick={() => open(id)} pendingAnnouncement="Открываем источник">
+            {item ? "Источник [" + item.number + "]" : "Источник " + (index + 1)} <Icon name="open" size={13}/>
+          </Button>;
+        })}
+      </li>)}</ol>
+    </CollapsiblePanel>
+  </Collapsible>;
 }

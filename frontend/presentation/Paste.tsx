@@ -1,10 +1,35 @@
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
+import { Button } from "@ui-sdk/react/button";
 import type { PasteSource } from "../domain/meeting";
 import { meetings } from "../infrastructure/meetings";
 import { Dialog } from "./Dialog";
 
 const format = "application/x-meetyai-origin";
 type Field = HTMLInputElement | HTMLTextAreaElement;
+
+function writeText(data: DataTransfer, text: string, key: string, origin?: number | null) {
+  if (origin != null) data.setData(format, JSON.stringify({ key, origin }));
+  data.setData("text/plain", text);
+}
+
+export function copyMarkdown(text: string, key: string, origin?: number | null) {
+  let written = false;
+  function copy(event: globalThis.ClipboardEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.clipboardData) return;
+    writeText(event.clipboardData, text, key, origin);
+    written = true;
+  }
+  document.addEventListener("copy", copy, { capture: true, once: true });
+  try {
+    return document.execCommand("copy") && written;
+  } catch {
+    return false;
+  } finally {
+    document.removeEventListener("copy", copy, true);
+  }
+}
 
 export function copyWithOrigin(event: ClipboardEvent<HTMLElement>, key: string) {
   const target = event.target;
@@ -26,8 +51,7 @@ export function copyWithOrigin(event: ClipboardEvent<HTMLElement>, key: string) 
   }
   if (!text) return;
   event.preventDefault();
-  event.clipboardData.setData("text/plain", text);
-  event.clipboardData.setData(format, JSON.stringify({ key, origin: Number(owner?.dataset.origin) || 0 }));
+  writeText(event.clipboardData, text, key, Number(owner?.dataset.origin) || 0);
 }
 
 type Insert = (value: string, confirmed: boolean, pasted: { text: string; confirmedIndependent: boolean }) => void;
@@ -39,8 +63,9 @@ export function ConfirmDraft({ text, close, confirm }: { text: string; close: ()
     <blockquote data-origin={0}>{text}</blockquote>
     <p>Если вы написали весь текст самостоятельно, подтвердите это и повторите действие.</p>
     <div className="dialog-actions">
-      <button className="small-action" onClick={close}>Отмена</button>
-      <button className="primary" onClick={() => { confirm(); close(); }}>Самостоятельный текст</button>
+      <Button className="small-action" onClick={close}>Отмена</Button>
+      <Button className="primary" data-agent-confirm="Подтвердит, что весь текст написан самостоятельно"
+        onClick={() => { confirm(); close(); }}>Самостоятельный текст</Button>
     </div>
   </Dialog>;
 }
@@ -135,9 +160,10 @@ export function usePaste(key?: string, allow?: (origin: number) => boolean, scop
     {!key && <p>В общих полях нельзя сохранять связанные цитаты.</p>}
     <div className="dialog-actions">
       {choice.source.evidenceId === 0
-        ? <button className="small-action" onClick={() => choose(undefined)}>Отмена</button>
-        : <button className="small-action" onClick={() => choice.select(true)}>Из чата «{choice.source.meetingName}»</button>}
-      <button className="primary" onClick={() => choice.select(false)}>Самостоятельный текст</button>
+        ? <Button className="small-action" onClick={() => choose(undefined)}>Отмена</Button>
+        : <Button className="small-action" onClick={() => choice.select(true)}>Из чата «{choice.source.meetingName}»</Button>}
+      <Button className="primary" data-agent-confirm="Подтвердит, что вставленный текст написан самостоятельно"
+        onClick={() => choice.select(false)}>Самостоятельный текст</Button>
     </div>
   </Dialog> : error ? <Dialog title="Вставка отменена" close={() => setError("")}>
     <p role="alert">{error}</p>
