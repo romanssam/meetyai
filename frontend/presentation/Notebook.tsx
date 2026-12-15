@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { Addition, Entry, Meeting } from "../domain/meeting";
 import { Dialog } from "./Dialog";
 import { usePaste } from "./Paste";
@@ -19,15 +19,20 @@ export function Notebook({ meeting, sources, draft, change, save, disabled, orig
   const [expanded, toggle] = useState(false);
   const [separate, split] = useState<Addition>();
   const transfer = usePaste(meeting.key, available);
-  const editing = meeting.entries.some(entry => entry.key === draft.key);
-  useEffect(() => {
+  const [editingKey, setEditingKey] = useState<string>();
+  const editing = draft.key === editingKey;
+  useLayoutEffect(() => {
+    if ((editing && !meeting.entries.some(entry => entry.key === draft.key)) || (draft.origin && !available(draft.origin))) {
+      change(emptyEntry(draft.kind));
+    }
     if (separate?.origin && !available(separate.origin)) split(undefined);
-  }, [available, separate]);
+  }, [available, change, draft, editing, meeting.entries, separate]);
   const notes = meeting.entries.filter(entry => entry.kind === "note");
   const materials = meeting.entries.filter(entry => entry.kind !== "note");
   const isNote = draft.kind === "note";
   function editor(entry: Entry) {
     if (entry.kind === "prepared") return;
+    setEditingKey(entry.key);
     change({ key: entry.key, kind: entry.kind, text: entry.quote, timeMs: entry.timeMs, anchorSource: entry.anchorSource, origin: entry.origin });
     toggle(Boolean(entry.anchorSource || entry.timeMs != null));
   }

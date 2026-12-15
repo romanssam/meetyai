@@ -113,6 +113,10 @@ async function workspace(page: Page) {
           case "cancel_answer": {
             const run = window.runs.at(-1)!;
             if (key !== run.input.key || args.attempt !== run.input.attempt) throw Error("Попытка не найдена");
+            if (room.messages.at(-1)?.status === "restricted") {
+              run.finish(structuredClone(room));
+              return;
+            }
             room.messages = [
               { id: 1, role: "user", status: "completed", text: run.input.text, evidence: [] },
               { id: 2, role: "assistant", status: "interrupted", text: "Первая часть", evidence: [],
@@ -255,6 +259,79 @@ async function linkedRoom(page: Page) {
   });
   await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
 }
+
+test("каждый чат сохраняет свой черновик вопроса, снятие связи оставляет самостоятельный ввод", async ({ page }) => {
+  await linkedRoom(page);
+  const question = page.getByLabel("Вопрос");
+  const continuation = page.getByLabel("Продолжить предыдущий ответ");
+  await continuation.uncheck();
+  await question.fill("Самостоятельный вопрос");
+  await page.getByRole("button", { name: /^Обсуждение · c/ }).click();
+  await expect(question).toHaveValue("");
+  await question.fill("Другой вопрос");
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await expect(question).toHaveValue("Самостоятельный вопрос");
+  await expect(continuation).not.toBeChecked();
+  await page.evaluate(() => { window.rooms[0].messages = []; });
+  await page.getByRole("button", { name: "Снять связь" }).click();
+  await expect(continuation).toHaveCount(0);
+  await expect(question).toHaveValue("Самостоятельный вопрос");
+  await question.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.runs[0]?.input)).toMatchObject({
+    text: "Самостоятельный вопрос", continuation: null,
+  });
+  await page.getByRole("button", { name: /^Обсуждение · c/ }).click();
+  await expect(question).toHaveValue("Другой вопрос");
+});
+
+test("уточнение к отозванному ответу не отправляется без явного выбора самостоятельного вопроса", async ({ page }) => {
+  await linkedRoom(page);
+  const input = page.getByLabel("Вопрос");
+  await expect(page.getByLabel("Продолжить предыдущий ответ")).toBeChecked();
+  await input.fill("А что с пятницей?");
+  await page.getByRole("button", { name: "[1]", exact: true }).click();
+  await paste(page, "Вопрос", true);
+  await expect(page.getByRole("button", { name: "Убрать цитату" })).toBeVisible();
+  await page.evaluate(() => {
+    window.rooms[0].messages[1] = { id: 2, role: "assistant", status: "restricted", text: "", evidence: [] };
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByRole("button", { name: "Убрать цитату" })).toHaveCount(0);
+  await expect(input).toHaveValue("А что с пятницей?");
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.runs.length)).toBe(0);
+  const send = page.getByRole("button", { name: "Отправить", exact: true });
+  await expect(send).toBeDisabled();
+  await page.getByRole("button", { name: /^Обсуждение · c/ }).click();
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await expect(send).toBeDisabled();
+  await page.getByRole("button", { name: "Подтвердить самостоятельный вопрос" }).click();
+  await send.click();
+  expect(await page.evaluate(() => window.runs[0].input)).toMatchObject({
+    text: "А что с пятницей?", continuation: null, origin: null, excerpt: null,
+  });
+});
+
+test("вопрос, начатый во время потока, сохраняет выбранную связь после завершения ответа", async ({ page }) => {
+  await workspace(page);
+  await question(page);
+  await page.getByLabel("Вопрос").fill("Какие сроки?");
+  await page.evaluate(() => {
+    const room = window.rooms[0];
+    room.messages = [
+      { id: 1, role: "user", text: window.runs[0].input.text, status: "completed", evidence: [] },
+      { id: 2, role: "assistant", text: "Проверим в пятницу", status: "completed", hasDependencies: true, evidence: [] },
+    ];
+    window.runs[0].finish(structuredClone(room));
+  });
+  await expect(page.getByLabel("Продолжить предыдущий ответ")).toBeChecked();
+  await page.evaluate(() => {
+    window.rooms[0].messages[1] = { id: 2, role: "assistant", status: "restricted", text: "", evidence: [] };
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByLabel("Сообщения")).toContainText("Содержимое скрыто");
+  await expect(page.getByRole("button", { name: "Отправить", exact: true })).toBeDisabled();
+});
 
 test("ход работы открывает точную реплику другой встречи, возврат сохраняет ввод", async ({ page }) => {
   await linkedRoom(page);
@@ -511,6 +588,65 @@ test("поток завершён в другом чате, возврат со�
   await expect.poll(() => feed.evaluate(element => Math.round(element.scrollTop))).toBe(680);
 });
 
+for (const retry of [false, true]) {
+  test(`возврат фокуса закрывает отозванный поток ${retry ? "повтора" : "нового вопроса"} до следующего события`, async ({ page }) => {
+    await workspace(page);
+    await question(page);
+    if (retry) {
+      await page.getByRole("button", { name: "Отменить", exact: true }).click();
+      await page.getByRole("button", { name: "Повторить", exact: true }).click();
+    }
+    await page.evaluate(() => {
+      const send = window.runs.at(-1)!.channel.onmessage;
+      send({ type: "preview", text: { title: "Документ", quote: "Предварительная выдержка" } });
+      send({ type: "step", text: {
+        id: 1, kind: "tool", server: "server", tool: "read", params: "", status: "running",
+        detail: "Проверяем источник", durationMs: null, evidenceIds: [],
+      } });
+    });
+    const messages = page.getByLabel("Сообщения");
+    await expect(messages.getByText("Предварительная выдержка")).toBeVisible();
+    await messages.getByText("Ход работы").click();
+    await expect(messages.getByText("Проверяем источник")).toBeVisible();
+    if (retry) {
+      await page.evaluate(() => window.runs.at(-1)!.channel.onmessage({ type: "delta", text: "Частичный ответ" }));
+      await expect(messages.getByText("Частичный ответ")).toBeVisible();
+    }
+    await page.evaluate(() => {
+      window.rooms[0].messages = [
+        { id: 1, role: "user", text: window.runs[0].input.text, status: "completed", evidence: [] },
+        { id: 2, role: "assistant", text: "", status: "restricted", evidence: [] },
+      ];
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(messages.locator(".assistant")).toHaveCount(0);
+    await page.evaluate(() => window.runs.at(-1)!.channel.onmessage({ type: "delta", text: "Запоздалый ответ" }));
+    await expect(messages.getByText(/Предварительная выдержка|Проверяем источник|Частичный ответ|Запоздалый ответ/)).toHaveCount(0);
+    await expect(messages).toContainText("Содержимое скрыто");
+    await expect(page.getByRole("button", { name: "Отменить", exact: true })).toHaveCount(0);
+  });
+}
+
+test("сбой подключения MCP оставляет закрытый ответ скрытым и ведёт к проверке сервера", async ({ page }) => {
+  await workspace(page);
+  await question(page);
+  await page.evaluate(() => {
+    const run = window.runs[0];
+    run.channel.onmessage({ type: "restricted", text: "" });
+    window.rooms[0].messages = [
+      { id: 1, role: "user", text: run.input.text, status: "completed", evidence: [] },
+      { id: 2, role: "assistant", text: "Закрытая выдержка", status: "restricted", evidence: [],
+        error: "Не удалось получить ответ MCP. Проверьте подключение в настройках." },
+    ];
+    run.finish(window.rooms[0]);
+  });
+  const messages = page.getByLabel("Сообщения");
+  await expect(messages).toContainText("Не удалось получить ответ MCP");
+  await expect(messages).not.toContainText("Закрытая выдержка");
+  await messages.getByRole("button", { name: "Настройки MCP" }).click();
+  await expect(page.getByRole("button", { name: "MCP-серверы", exact: true })).toHaveAttribute("aria-pressed", "true");
+});
+
 test("поток нового ответа не сбрасывается при возврате фокуса после старого отзыва", async ({ page }) => {
   await workspace(page);
   await page.evaluate(() => {
@@ -587,22 +723,46 @@ test("крестик в настройках закрывает окно, а Н�
 });
 
 test("крестик в настройках сохраняет право отменить выход и проверить черновик заметки", async ({ page }) => {
-  await workspace(page);
+  await linkedRoom(page);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
-  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
   await page.getByLabel("Текст заметки").fill("Моя заметка");
   await button("Настройки").click();
   await page.getByLabel("Сводка рассуждений").selectOption("none");
   await page.evaluate(() => window.requestClose());
   await button("Остаться").click();
   await expect(page.getByLabel("Сводка рассуждений")).toHaveValue("none");
+  await page.evaluate(() => {
+    window.rooms[0].messages[1] = { id: 2, role: "assistant", status: "restricted", text: "", evidence: [] };
+  });
   await page.evaluate(() => window.requestClose());
   await button("Выйти без сохранения").click();
   await expect(page.getByRole("dialog", { name: "Сохранить изменения встречи?" })).toBeVisible();
+  await expect(page.getByLabel("Сообщения")).toContainText("Содержимое скрыто");
+  await expect(page.getByText("В пятницу проверим кнопки редактирования")).toHaveCount(0);
   expect(await page.evaluate(() => window.destroyed)).toBe(0);
   await page.getByRole("dialog").getByRole("button", { name: "Сохранить встречу" }).click();
   await expect.poll(() => page.evaluate(() => window.destroyed)).toBe(1);
   expect(await page.evaluate(() => window.lastEntry?.text)).toBe("Моя заметка");
+});
+
+test("отзыв доступа сбрасывает правку сохранённой заметки без явной ссылки на источник", async ({ page }) => {
+  await workspace(page);
+  await page.evaluate(() => {
+    window.rooms[0].entries.push({
+      id: 1, key: "old", kind: "note", quote: "Закрытая заметка", origin: null, timeMs: null, anchorSource: "old-source",
+    });
+  });
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await page.getByRole("button", { name: "Изменить", exact: true }).click();
+  const text = page.getByLabel("Текст заметки");
+  await expect(text).toHaveValue("Закрытая заметка");
+  await text.fill("Закрытая заметка с правкой");
+  await page.evaluate(() => {
+    window.rooms[0].entries = [];
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(text).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Сохранить заметку" })).toBeDisabled();
 });
 
 test("область поиска не заполняет текст, а переключение контекста сбрасывает неактивный выбор", async ({ page }) => {

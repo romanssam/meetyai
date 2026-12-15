@@ -76,16 +76,17 @@ function RetryDialog({ attempt, settings, close, send }: {
   </Dialog>;
 }
 
-export function Chat({ meetingKey, meetingName, chat, refresh, saving, position, settings }: {
+export function Chat({ meetingKey, meetingName, chat, refresh, saving, position, settings, openMcp }: {
   meetingKey: string; chat: Conversation; refresh: () => Promise<void>; saving: boolean;
   meetingName: string; position: ReadingPosition;
-  settings: Settings;
+  settings: Settings; openMcp: () => void;
 }) {
   const { pending, messages, send, draft, change } = chat;
   const scope = [settings.revision, chat.access, saving].join("/");
   const transfer = usePaste(meetingKey, chat.available, scope);
   const toolTransfer = usePaste(undefined, undefined, scope);
   const reviewing = transfer.busy || toolTransfer.busy;
+  const canSend = !saving && !pending && !reviewing && !chat.staleContinuation && !!(draft.text.trim() || draft.excerpt);
   const tools = settings.servers.filter(server => server.enabled).flatMap(server =>
     server.tools.filter(tool => server.allowedTools.includes(tool.name)).map(tool => ({ tool, server })));
   const [manual, select] = useState<{ key: string; text: string; confirmed?: boolean }>();
@@ -132,7 +133,7 @@ export function Chat({ meetingKey, meetingName, chat, refresh, saving, position,
   }
 
   async function submit() {
-    if (saving || pending || reviewing || (!draft.text.trim() && !draft.excerpt)) return;
+    if (!canSend) return;
     setError("");
     let tool: Ask["tool"];
     if (manual) {
@@ -155,7 +156,9 @@ export function Chat({ meetingKey, meetingName, chat, refresh, saving, position,
         <p>Введите вопрос или отправьте фрагмент из расшифровки.</p></div>}
       <ol className="messages" aria-label="Сообщения">
         {messages.map((message, index) => message.status === "restricted"
-          ? <li key={message.id} data-message={message.id} className="muted">Содержимое скрыто. Источник изменился или доступ отозван.</li>
+          ? <li key={message.id} data-message={message.id} className="muted">Содержимое скрыто. {message.error
+            ? <>{message.error} <button className="link" disabled={saving || !!pending} onClick={openMcp}>Настройки MCP</button></>
+            : "Источник изменился или доступ отозван."}</li>
           : <li key={message.role + index} data-message={message.id} className={message.role}
           data-origin={message.role === "user" && message.excerpt ? undefined :
             message.status === "streaming" || (message.status !== "completed" && message.hasDependencies) ? 0 : message.origin}>
@@ -213,8 +216,11 @@ export function Chat({ meetingKey, meetingName, chat, refresh, saving, position,
         <details><summary>Схема параметров</summary><pre>{JSON.stringify(chosen.tool.inputSchema, null, 2)}</pre></details>
       </div>}
       {chat.blocked && <small>В другом чате ещё готовится ответ.</small>}
-      {!pending && chat.suggestion && <label className="continuation">
-        <input type="checkbox" checked={!!chat.continuation} onChange={event => change({ ...draft, independentOf: event.target.checked ? undefined : chat.suggestion ?? undefined })}/>
+      {!pending && chat.staleContinuation ? <div className="continuation">
+        <span>Предыдущий ответ недоступен.</span>
+        <button type="button" className="link" onClick={() => change({ ...draft, continuation: null })}>Подтвердить самостоятельный вопрос</button>
+      </div> : chat.suggestion && <label className="continuation">
+        <input type="checkbox" checked={!!chat.continuation} onChange={event => change({ ...draft, continuation: event.target.checked ? chat.suggestion : null })}/>
         Продолжить предыдущий ответ
       </label>}
       {draft.excerpt && <div className="attached" data-origin={draft.origin}>
@@ -237,7 +243,7 @@ export function Chat({ meetingKey, meetingName, chat, refresh, saving, position,
       <div><small>Enter · отправить　 Shift + Enter · новая строка</small>
         {pending
           ? <button className="cancel" type="button" disabled={pending.cancelling} onClick={chat.cancel}><Icon name="stop" size={14}/>Отменить</button>
-          : <button className="primary" disabled={saving || reviewing || (!draft.text.trim() && !draft.excerpt)} aria-label="Отправить"><Icon name="send" size={19}/></button>}
+          : <button className="primary" disabled={!canSend} aria-label="Отправить"><Icon name="send" size={19}/></button>}
       </div>
     </form>
     {transfer.dialog}

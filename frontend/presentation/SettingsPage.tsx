@@ -102,11 +102,12 @@ function CodexSettings({ info, value, change, connect, run }: {
   </>;
 }
 
-export function SettingsPage({ initial, close, exit, saved }: {
+export function SettingsPage({ initial, initialSection, close, exit, saved }: {
+  initialSection: "Codex" | "MCP-серверы";
   initial: Settings; close: () => void; exit: () => void; saved: (next: Settings) => Promise<void>;
 }) {
   const [draft, set] = useState(initial);
-  const [section, select] = useState<string>("Codex");
+  const [section, select] = useState<string>(initialSection);
   const [info, connected] = useState<CodexInfo>();
   const [error, report] = useState("");
   const [checking, busy] = useState(false);
