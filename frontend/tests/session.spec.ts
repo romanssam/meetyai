@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { choose } from "./choose";
 import type { CaptureEvent as SessionEvent } from "../domain/capture";
 
 type MockSession = { pageId: number, config: { microphone: string | null }, onEvent: { onmessage(event: SessionEvent): void } };
@@ -35,7 +36,7 @@ test("отказ перечислить входы предупреждает п
   const warning = "Микрофон недоступен. Проверьте разрешение Windows.";
   await openApp(page, true, warning);
   await expect(page.getByText(warning)).toBeVisible();
-  await page.getByLabel("Системный звук", { exact: true }).selectOption("out");
+  await choose(page, "Системный звук", "Тестовые наушники");
   await page.getByRole("button", { name: "Начать" }).click();
   await expect.poll(() => page.evaluate(() => window.mockSessions.length)).toBe(1);
   expect(await page.evaluate(() => window.mockSessions[0].config)).toMatchObject({ microphone: null, output: "out" });
@@ -56,11 +57,12 @@ test("без устройств окно открывается с закрыт�
 
 test("черновики, клавиши, остановка и новый сеанс", async ({ page }) => {
   await openApp(page);
-  await page.getByLabel("Системный звук", { exact: true }).selectOption("out");
-  await page.getByLabel("Включить микрофон").check();
+  await choose(page, "Системный звук", "Тестовые наушники");
+  await page.getByRole("switch", { name: "Включить микрофон" }).press("Space");
+  await expect(page.getByLabel("Включить микрофон")).toBeChecked();
   await expect(page.getByRole("button", { name: "Начать" })).toBeDisabled();
-  await page.getByLabel("Вход микрофона").selectOption("mic");
-  await page.getByLabel("Длительность выделения").selectOption("30");
+  await choose(page, "Вход микрофона", "Тестовый вход");
+  await choose(page, "Длительность выделения", "30 с");
   await page.getByRole("button", { name: "Начать" }).click();
   await expect.poll(() => page.evaluate(() => window.mockSessions.length)).toBe(1);
   expect(await page.evaluate(() => window.mockSessions[0].config)).toMatchObject({ output: "out", microphone: "mic", lookback: 30 });
@@ -93,7 +95,8 @@ test("черновики, клавиши, остановка и новый се�
   await expect(page.getByText("Захват остановлен")).toBeVisible();
   await send(page, { ...system, id: 2, text: "опоздавшее событие" });
   await expect(feed.getByText("вторая фраза")).toBeVisible();
-  await page.getByLabel("Включить микрофон").uncheck();
+  await page.getByRole("switch", { name: "Включить микрофон" }).press("Space");
+  await expect(page.getByLabel("Включить микрофон")).not.toBeChecked();
   await page.getByRole("button", { name: "Начать" }).click();
   await expect.poll(() => page.evaluate(() => window.mockSessions.length)).toBe(2);
   expect(await page.evaluate(() => window.mockSessions[1].config.microphone)).toBeNull();
@@ -110,11 +113,12 @@ test("черновики, клавиши, остановка и новый се�
 
 test("у выходов с одинаковым именем различимы метки и ID", async ({ page }) => {
   await openApp(page, true, "", true);
-  const output = page.getByLabel("Системный звук", { exact: true });
+  await page.getByRole("combobox", { name: "Системный звук" }).click();
+  const output = page.getByRole("listbox");
   await expect(output.getByRole("option")).toHaveCount(3);
   const names = await output.getByRole("option").allTextContents();
   expect(names.slice(1)).toEqual(["Наушники · A-matching", "Наушники · B-matching"]);
-  await output.selectOption({ label: names[2] });
+  await output.getByRole("option", { name: names[2], exact: true }).click();
   await page.getByRole("button", { name: "Начать", exact: true }).click();
   expect(await page.evaluate(() => window.mockSessions[0].config)).toMatchObject({ output: "device-B-matching", microphone: null });
 });

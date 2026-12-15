@@ -1,3 +1,5 @@
+import "@ui-sdk/core/web.css";
+import "@fontsource-variable/onest";
 import { createRoot } from "react-dom/client";
 import { Workspace } from "./presentation/Workspace";
 import "./style.css";

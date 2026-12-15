@@ -1,4 +1,10 @@
 const paths = {
+  edit: <path d="m14 5 4-3 4 4-4 4M14 5l4 5-8 8-5 1 1-5zM11 4H3v18h17v-9"/>,
+  copy: <><rect x="8" y="7" width="12" height="15" rx="1.5"/><path d="M15 4V2H4a1 1 0 0 0-1 1v13h2"/></>,
+  layers: <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>,
+  next: <path d="M4 12h16m-7-7 7 7-7 7"/>,
+  folderAdd: <path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM9 13.5h6m-3-3v6"/>,
+  micOff: <path d="M3 3l18 18M9 5a3 3 0 0 1 6 1v5m-6-2v2a3 3 0 0 0 4 3m-8-3a7 7 0 0 0 12 5m2-5-.3 2M12 18v3m-3 0h6"/>,
   more: <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3.3"/>,
   chain: <path d="m9 15 6-6M10 6l2-2a5.66 5.66 0 0 1 8 8l-3 3M7 9l-3 3a5.66 5.66 0 0 0 8 8l2-2"/>,
   down: <path d="M12 4v16m-7-7 7 7 7-7"/>,
@@ -29,13 +35,19 @@ const paths = {
 } as const;
 
 export function Icon({ name, size = 16 }: { name: keyof typeof paths; size?: number }) {
-  return <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
+  return <svg aria-hidden="true" focusable="false" style={{ width: size, height: size }} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
 }
 
 export function BrandMark() {
-  return <svg className="brand-mark" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
-    <rect width="32" height="32" rx="9" fill="#F4BF53" />
-    <path d="M7 22V11l6 6 6-8v14m5-12v9" stroke="#202220" fill="none" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+  return <svg className="brand-mark" width="25" height="25" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M2 10v4m5-8v12m5-15v18m5-14v10m5-7v4" stroke="currentColor" strokeLinecap="round" strokeWidth="3"/>
+  </svg>;
+}
+
+export function SoundWave() {
+  return <svg className="sound-wave" viewBox="0 0 160 70" aria-hidden="true">
+    <path stroke="currentColor" strokeWidth="4" strokeLinecap="round" fill="none"
+      d="M5 34v2m10-9v16m10-22v28m10-18v8m10-14v20m10-31v42M65 6v58m10-38v18m10-24v30m10-37v44m10-30v16m10-12v8m10-18v28m10-33v38m10-28v18m10-11v4"/>
   </svg>;
 }
 

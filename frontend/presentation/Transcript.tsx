@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import { EmptyMark, Icon } from "./Marks";
+import { ScrollArea, ScrollAreaContent, ScrollAreaViewport } from "@ui-sdk/react/scroll-area";
+import { SoundWave, Icon } from "./Marks";
 import { sourceName, type Capture } from "./format";
 
 function emptyHint({ session, devices, configuration }: Capture) {
@@ -31,16 +32,22 @@ export function Transcript({ capture }: { capture: Capture }) {
   const emptyTitle = phase === "running" ? "Ожидание речи" : phase === "stopped" ? "Реплик пока нет" : "Здесь появится речь";
   return <section className="transcript pane">
     <header className="pane-head"><Icon name="transcript"/><h2 id="feed-title">Лента реплик</h2><span className="count">{lines.length}</span></header>
-    <div className="feed" ref={scroll} role="region" aria-label="Лента реплик" tabIndex={0} onScroll={e => {
-      const el = e.currentTarget;
-      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-    }}>
-      {lines.length ? <ol className="lines">{lines.map(line => <li key={line.source + ":" + line.id} className={`line ${line.source}`}>
-        <span className="line-icon"><Icon name={line.source}/></span>
-        <div><span className="source-name">{sourceName[line.source]}</span>
-          <p>{line.text}{running && !line.finalText && <span className="cursor" aria-label="Речь продолжается" />}</p>
-        </div>
-      </li>)}</ol> : <div className="feed-empty"><EmptyMark/><h3>{emptyTitle}</h3><p>{emptyHint(capture)}</p></div>}
-    </div>
+    <ScrollArea className="transcript-scroll">
+      <ScrollAreaViewport className="feed" ref={scroll} role="region" aria-label="Лента реплик" tabIndex={0} onScroll={e => {
+        const el = e.currentTarget;
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      }}>
+        {lines.length ? <ScrollAreaContent render={<ol/>} className="lines">
+          {lines.map(line => <li key={line.source + ":" + line.id} className={`line ${line.source}`}>
+            <span className="line-icon"><Icon name={line.source}/></span>
+            <div><span className="source-name">{sourceName[line.source]}</span>
+              <p>{line.text}{running && !line.finalText && <span className="cursor" aria-label="Речь продолжается" />}</p>
+            </div>
+          </li>)}
+        </ScrollAreaContent> : <ScrollAreaContent className="feed-empty">
+          <SoundWave/><h3>{emptyTitle}</h3><p>{emptyHint(capture)}</p>
+        </ScrollAreaContent>}
+      </ScrollAreaViewport>
+    </ScrollArea>
   </section>;
 }

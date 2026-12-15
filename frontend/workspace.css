@@ -245,32 +245,30 @@ button.evidence:hover { border-color: #a68545; background: #fdf8eb; }
 .open-settings svg { color: #dbb468; }
 .content[hidden],.editing .menu,.editing .shade { display: none; }
 .current-agent { display: block; margin-bottom: 8px; font-weight: 550; }
-.settings-page { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); animation: enter .15s ease-out; }
-.settings-page > header,.settings-page > nav,.settings-page > footer { padding-inline: max(var(--space), calc((100% - 730px) / 2)); }
-.settings-page > header { padding-block: 22px 18px; }
-.settings-page > header button { margin-bottom: 10px; }
+.settings-page { background: var(--paper); animation: enter .15s ease-out; }
+.settings-page > header,.settings-page > nav,.settings-page > footer { padding-inline: max(var(--space), calc((100% - 760px) / 2)); }
+.settings-page > header { padding-block: 14px 9px; }
+.settings-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.settings-page > header button { margin-bottom: 6px; color: var(--muted); }
 .settings-page > header button svg { transform: rotate(90deg); }
-.settings-page h1 { font-size: clamp(28px, 3vw, 36px); }
+.settings-page h1 { font-size: clamp(28px, 2.7vw, 36px); }
 .settings-page p,.settings-page small { font-weight: 400; font-size: 13px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
-.settings-page header p { margin-top: 8px; }
-.settings-page > nav { display: flex; gap: clamp(10px, 2vw, 26px); overflow-x: auto; border-bottom: 1px solid var(--line); }
-.settings-page > nav button { display: flex; flex-shrink: 0; align-items: center; gap: 7px; padding: 12px 0; border-bottom: 2px solid transparent; color: var(--muted); font-weight: 550; }
-.settings-page > nav button[aria-pressed=true] { color: var(--ink); border-color: #c38b23; }
-.settings-scroll { overflow: auto; flex: 1; padding: 24px var(--space); scrollbar-width: thin; }
-.settings-scroll > fieldset { margin: 0 auto; padding: clamp(16px, 2.2vw, 26px); width: min(730px, 100%); min-inline-size: 0;
-  border: 1px solid var(--line); border-radius: 14px; background: var(--paper); box-shadow: 0 2px 4px #31351803; }
-.settings-scroll h2 { font-size: 18px; font-weight: 650; }
+.settings-page header p { text-align: end; max-width: 55%; }
+.settings-page > nav { gap: clamp(12px, 2vw, 26px); overflow-x: auto; }
+.settings-page > nav button:focus-visible,.tabs button:focus-visible { outline-offset: -3px; }
+.settings-scroll { overflow: auto; flex: 1; padding: 17px var(--space); background: var(--panel); }
+.settings-scroll > fieldset { margin: 0 auto; gap: 12px; padding: clamp(18px, 1.8vw, 22px); width: min(760px, 100%); min-inline-size: 0;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--paper); box-shadow: var(--card-shadow); }
+.settings-scroll h2 { font-size: 18px; font-weight: 650; letter-spacing: -.02em; }
+.settings-scroll .fields > h2:not(:first-child) { border-top: 1px solid var(--line); padding-top: 19px; margin-top: 4px; }
 .settings-scroll h3 { font-size: 15px; }
 .settings-scroll .inline-actions,.settings-page > footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.settings-page .fields .check-option { display: inline-flex; align-items: center; font-weight: 450; gap: 8px; }
-.settings-page input[type=checkbox] { accent-color: #836329; margin: 0; }
+.settings-scroll .check-option { display: inline-flex; align-items: center; font-weight: 450; gap: 9px; cursor: pointer; }
 .settings-page label,.settings-page h3 { overflow-wrap: anywhere; }
-.settings-scroll .connection { padding: 18px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); gap: 12px; }
+.settings-scroll .connection { padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); gap: 14px; }
 .settings-scroll .connection .link { flex: none; }
 .settings-scroll .program-args .inline-actions { flex-wrap: nowrap; margin-bottom: 7px; }
 .settings-scroll .audio-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.settings-scroll .source-field .field-heading { display: flex; }
-.settings-scroll .select-wrap select { padding-right: 35px; }
 .settings-page > footer { padding-block: 15px; border-top: 1px solid var(--line); background: var(--paper); }
 .settings-page > footer > div { flex: 1; overflow-wrap: anywhere; }
 @media (max-width: 600px) {

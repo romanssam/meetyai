@@ -1,7 +1,7 @@
 import { CaptureControls } from "./CaptureControls";
 import { Transcript } from "./Transcript";
 import { Fragments } from "./Fragments";
-import { BrandMark, Icon } from "./Marks";
+import { Icon } from "./Marks";
 import type { Capture } from "./format";
 import type { Selection } from "../domain/capture";
 
@@ -11,8 +11,7 @@ export function Studio({ capture, embedded, send, disabled }: {
   const { session } = capture;
   return <section className="studio">
     {!embedded && <header className="brand-bar"><div className="bar-inner">
-      <div className="wordmark"><BrandMark /><span>Meety<span className="wordmark-ai">AI</span></span></div>
-      <span className="brand-divider" aria-hidden="true" /><span className="workspace-name">Студия расшифровки</span>
+      <span className="workspace-name">Студия расшифровки</span>
       <span className="engine"><Icon name="cpu" size={15} /><b>T-one</b><span className="engine-separator">/</span>Локально</span>
     </div></header>}
     <div className="studio-body">
