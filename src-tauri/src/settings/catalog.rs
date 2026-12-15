@@ -312,7 +312,12 @@ fn accept_response(
         revoke(profile)?;
     }
     apply_permissions(db)?;
-    let reply = checked?;
+    let reply = checked.map_err(|error| match error.as_str() {
+        mcp::HTTP | program::TIMEOUT | transport::TIMEOUT | transport::CLOSED => {
+            meetyai::knowledge::MCP_CONNECTION_ERROR.to_owned()
+        }
+        _ => error,
+    })?;
     if reply["isError"] == true {
         return Err("Инструмент MCP сообщил об ошибке выполнения.".into());
     }
@@ -329,7 +334,7 @@ mod tests {
     fn failed_call_or_revoked_grant_cannot_publish_tool_output() {
         let _serial = PERMISSIONS_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        let db = KnowledgeBase::open(dir.path().join("db"), "qa").unwrap();
+        let mut db = KnowledgeBase::open(dir.path().join("db"), "qa").unwrap();
         let source = Server {
             key: "codex-sample".into(),
             name: "sample".into(),
@@ -360,6 +365,43 @@ mod tests {
         let safe = accept_response(&db, profile, &grant, Ok(error)).unwrap_err();
         assert!(!safe.contains("private-error"));
         assert!(require_current(&db, &grant).is_ok());
+        for cause in [transport::TIMEOUT, program::TIMEOUT, mcp::HTTP, DENIED] {
+            use meetyai::knowledge::{Attempt, MCP_CONNECTION_ERROR, WorkStep};
+            let key = db.create_meeting("Test", None).unwrap();
+            let id = db.begin_turn(&key, "Test", None).unwrap();
+            db.bind_attempt(
+                &key,
+                id,
+                &Attempt {
+                    agent: "qa".into(),
+                    fingerprint: "qa".into(),
+                    model: None,
+                    effort: None,
+                    summary: None,
+                    manual: true,
+                    tool: Some(grant.clone()),
+                },
+            )
+            .unwrap();
+            db.write_step(&key, id, &mut WorkStep::handbook()).unwrap();
+            let fault = accept_response(&db, profile, &grant, Err(cause.into())).unwrap_err();
+            assert!(db.check_turn(&key, id).is_err());
+            db.finish_turn(&key, id, "error", Some(&fault)).unwrap();
+            let message = db.messages(&key).unwrap().pop().unwrap();
+            assert_eq!(message.status, "restricted");
+            assert!(message.steps.is_empty() && message.text.is_empty());
+            assert_eq!(
+                message.error.as_deref(),
+                (cause != DENIED).then_some(MCP_CONNECTION_ERROR)
+            );
+            mark_verified(&profile.key, vec![grant.clone()]).unwrap();
+            apply_permissions(&db).unwrap();
+            if cause != DENIED {
+                let restored = db.messages(&key).unwrap().pop().unwrap();
+                assert_eq!(restored.status, "error");
+                assert_eq!(restored.steps[0].status, "error");
+            }
+        }
         assert!(accept_response(&db, profile, &grant, Err(DENIED.into())).is_err());
         assert!(!VERIFIED.lock().unwrap().contains(&grant));
         assert!(accept_response(&db, profile, &grant, Ok(reply.clone())).is_err());

@@ -1,4 +1,4 @@
-pub(crate) mod safety;
+pub(crate) use meetyai::knowledge::safety;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transport;
@@ -275,7 +275,7 @@ impl Launch {
             snippets.push(turn.external(connection, grant, self.manual.as_ref())?);
         }
         if snippets.is_empty() || matches!(self.provider, Provider::External(_)) {
-            let mut hits = turn.local(&question)?;
+            let (mut hits, _) = turn.local(&question)?;
             snippets.append(&mut hits);
         }
         let start = Instant::now();
@@ -354,7 +354,10 @@ fn handbook_anchor(db: &KnowledgeBase, key: &str) -> Result<Hit> {
     db.search(key, Search::Exact("handbook/project"))
         .map_err(|_| ACCESS)?
         .into_iter()
-        .find(|hit| hit.source_key.as_deref() == Some("handbook/project"))
+        .find(|hit| {
+            hit.source_key.as_deref() == Some("handbook/project")
+                && safety::check(&hit.quote).is_ok()
+        })
         .ok_or_else(|| "В этой встрече нет доступа к Project Handbook.".into())
 }
 
@@ -438,7 +441,7 @@ impl Request<'_> {
             .map_err(db_error)
     }
 
-    fn local(&mut self, query: &str) -> Result<Vec<Value>> {
+    fn local(&mut self, query: &str) -> Result<(Vec<Value>, Vec<i64>)> {
         self.ensure()?;
         let mut step = self.event(WorkStep::search(query.split_whitespace().count(), 3))?;
         let clock = Instant::now();
@@ -447,6 +450,7 @@ impl Request<'_> {
             .search_for_turn(self.meeting, self.assistant, query, 3)
             .map_err(db_error)?;
         let mut snippets = Vec::new();
+        let mut hit_ids = Vec::new();
         for hit in hits {
             let quote = hit.quote.chars().take(560).collect::<String>();
             let title = hit
@@ -468,6 +472,7 @@ impl Request<'_> {
                 continue;
             }
             step.evidence_ids.push(id);
+            hit_ids.push(hit.id);
             snippets.push(
                 json!({"number":self.number(id),"kind":hit.kind,"source":title,"quote":quote}),
             );
@@ -483,7 +488,7 @@ impl Request<'_> {
         step.detail = format!("Найдено фрагментов — {}", snippets.len());
         step.status = "completed".into();
         self.event(step)?;
-        Ok(snippets)
+        Ok((snippets, hit_ids))
     }
 
     fn external(
@@ -525,6 +530,12 @@ impl Request<'_> {
         }
         let result = channel.invoke(self.db, grant, manual, self.cancel);
         metrics::elapsed("mcp.tool", start);
+        if result
+            .as_ref()
+            .is_err_and(|error| error == meetyai::knowledge::MCP_CONNECTION_ERROR)
+        {
+            return result;
+        }
         self.ensure()?;
         step.duration_ms = Some(start.elapsed().as_millis() as i64);
         let checked = result.and_then(|data| {
@@ -609,7 +620,7 @@ impl Request<'_> {
                         .filter(|s| !s.is_empty() && s.len() <= 2048)
                         .ok_or(ACCESS)?;
                     safety::check(query)?;
-                    let snippets = self.local(query)?;
+                    let (snippets, hit_ids) = self.local(query)?;
                     self.ensure()?;
                     let call_id = p["callId"]
                         .as_str()
@@ -621,7 +632,7 @@ impl Request<'_> {
                             self.assistant,
                             &server.thread,
                             &server.turn,
-                            Some((call_id, "search_knowledge", &self.sources)),
+                            Some((call_id, "search_knowledge", &hit_ids)),
                         )
                         .map_err(db_error)?;
                     server.send(json!({"id":message["id"],"result":{"success":true,"contentItems":[{"type":"inputText","text":json!(snippets).to_string()}]}}))?;

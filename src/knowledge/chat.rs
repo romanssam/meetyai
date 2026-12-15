@@ -3,6 +3,9 @@ use serde::Serialize;
 
 use super::{Attempt, Hit, KnowledgeBase, Result, settings};
 
+pub const MCP_CONNECTION_ERROR: &str =
+    "Не удалось получить ответ MCP. Проверьте подключение в настройках.";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Evidence {
@@ -45,7 +48,9 @@ fn evidence_row(row: &Row<'_>) -> rusqlite::Result<Evidence> {
         kind: row.get("kind")?,
         title: row.get("title")?,
         quote: row.get("quote")?,
-        link: row.get("link")?,
+        link: row
+            .get::<_, Option<String>>("link")?
+            .filter(|s| super::import::public_link(s)),
         time_ms: row.get("time_ms")?,
         meeting_key: row.get("meeting_key")?,
         meeting_name: row.get("meeting_name")?,
@@ -232,9 +237,6 @@ impl KnowledgeBase {
                 );
             }
         }
-        if input.source.is_none() && !input.confirmed_independent {
-            super::provenance::require_choice(&tx, &self.workspace, Some(meeting), question, true)?;
-        }
         let mode = if input.legacy {
             "legacy"
         } else if input.continuation.is_some() {
@@ -242,6 +244,15 @@ impl KnowledgeBase {
         } else {
             "independent"
         };
+        if input.source.is_none() && !input.confirmed_independent {
+            super::provenance::require_choice(
+                &tx,
+                &self.workspace,
+                Some(meeting),
+                question,
+                Some(mode),
+            )?;
+        }
         let user:i64=tx.query_row(
             "INSERT INTO chat_messages(meeting_id,role,body,status,speech_time_ms,speech_end_ms,speech_source,mode,origin,excerpt)
             VALUES(?1,'user',?2,'completed',?3,?4,?5,?6,?7,?8) RETURNING id",
@@ -372,12 +383,24 @@ impl KnowledgeBase {
             "SELECT a.readable FROM readable_messages a JOIN meetings m ON m.id=a.meeting_id
              WHERE m.workspace=?1 AND m.key=?2 AND a.id=?3 AND a.role='assistant' AND a.status='streaming'",
             (&self.workspace,meeting,assistant),|row|row.get::<_,bool>(0))?;
+        let connection_failed = status == "error" && error == Some(MCP_CONNECTION_ERROR);
+        if connection_failed {
+            tx.execute(
+                "UPDATE chat_steps SET status='error', detail=?2
+                 WHERE assistant_id=?1 AND kind='tool' AND status='running'",
+                (assistant, MCP_CONNECTION_ERROR),
+            )?;
+        }
         tx.execute(
             "UPDATE chat_messages SET status=?2,error=?3 WHERE id=?1",
             (
                 assistant,
-                if readable { status } else { "interrupted" },
-                error.filter(|_| readable),
+                if readable || connection_failed {
+                    status
+                } else {
+                    "interrupted"
+                },
+                error.filter(|_| readable || connection_failed),
             ),
         )?;
         tx.commit()?;
@@ -524,7 +547,7 @@ impl KnowledgeBase {
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
             ON CONFLICT(assistant_id,fragment_id,kind,quote) DO UPDATE SET title=excluded.title RETURNING id",
             params![assistant,hit.id,hit.quote,hit.revision,evidence.kind,evidence.title,
-                evidence.quote,evidence.link,evidence.time_ms,owner,hit.version],
+                evidence.quote,evidence.link.filter(|link| super::import::public_link(link)),evidence.time_ms,owner,hit.version],
             |row|row.get(0))?;
         tx.execute(
             "INSERT OR IGNORE INTO chat_dependencies(message_id,evidence_id) VALUES(?1,?2)",
@@ -638,8 +661,7 @@ fn read_messages(conn: &Connection, mid: i64, before: Option<i64>) -> Result<Vec
     let mut stmt=conn.prepare_cached(
         "SELECT m.*,EXISTS (SELECT 1 FROM chat_dependencies d WHERE d.message_id=m.id) AS dependent,
             EXISTS(SELECT 1 FROM message_tools t WHERE t.message_id=m.id) AS remote,
-            EXISTS(SELECT 1 FROM chat_dependencies d JOIN chat_evidence e ON e.id=d.evidence_id
-                WHERE d.message_id=m.id AND e.owner_id<>m.meeting_id) AS linked
+            EXISTS(SELECT 1 FROM transfers t WHERE t.message_id=m.id AND t.origin<0) AS linked
          FROM readable_messages m WHERE m.meeting_id=?1 AND (?2 IS NULL OR
             (m.id<?2 AND readable AND m.status='completed' AND
                 (m.id=(SELECT max(id) FROM chat_messages WHERE meeting_id=?1 AND id<?2 AND role='user')
@@ -688,7 +710,9 @@ fn read_messages(conn: &Connection, mid: i64, before: Option<i64>) -> Result<Vec
             } else {
                 "restricted".into()
             },
-            error: if readable { row.get("error")? } else { None },
+            error: row
+                .get::<_, Option<String>>("error")?
+                .filter(|error| readable || error == MCP_CONNECTION_ERROR),
             speech_time_ms: if readable {
                 row.get("speech_time_ms")?
             } else {

@@ -388,7 +388,7 @@ impl KnowledgeBase {
                     &self.workspace,
                     Some(meeting),
                     &entry.text,
-                    false,
+                    None,
                 )?;
             }
             if entry.key.trim().is_empty() || entry.text.trim().is_empty() {

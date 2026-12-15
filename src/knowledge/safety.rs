@@ -1,3 +1,29 @@
+pub fn credential_field(name: &str) -> bool {
+    let key = name
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', '_', '.'], "");
+    matches!(
+        key.as_str(),
+        "auth" | "bearer" | "sessionid" | "sig" | "signature"
+    ) || [
+        "token",
+        "apikey",
+        "passphrase",
+        "password",
+        "passwd",
+        "credential",
+        "accesskey",
+        "privatekey",
+        "secret",
+        "cookie",
+        "authorization",
+        "amzsignature",
+    ]
+    .iter()
+    .any(|field| key.contains(field))
+}
+
 const PRIVATE: &str = "Ответ остановлен. Обнаружены конфиденциальные данные.";
 const MARKERS: &[&str] = &[
     "authorization",
@@ -33,42 +59,34 @@ const MARKERS: &[&str] = &[
     "private-key",
 ];
 
-pub(crate) fn check(text: &str) -> Result<(), String> {
+const FIELDS: &[&str] = &["token", "cookie"];
+
+pub fn check(text: &str) -> Result<(), String> {
     let lower = text.to_ascii_lowercase();
-    if MARKERS.iter().any(|m| lower.contains(m)) {
+    if MARKERS.iter().any(|&marker| {
+        lower
+            .match_indices(marker)
+            .any(|(i, _)| marker != "sk-" || !lower[..i].ends_with(char::is_alphanumeric))
+    }) || FIELDS.iter().any(|&name| {
+        lower.match_indices(name).any(|(i, _)| {
+            lower[i + name.len()..]
+                .trim_start()
+                .starts_with(['=', ':', '"', '\''])
+        })
+    }) {
         return Err(PRIVATE.into());
     }
     Ok(())
 }
 
-pub(crate) fn credential_field(name: &str) -> bool {
-    let key = name.to_ascii_lowercase().replace(['-', '_', '.'], "");
-    matches!(key.as_str(), "auth" | "bearer" | "sessionid")
-        || [
-            "token",
-            "apikey",
-            "passphrase",
-            "password",
-            "passwd",
-            "credential",
-            "accesskey",
-            "privatekey",
-            "secret",
-            "cookie",
-            "authorization",
-        ]
-        .iter()
-        .any(|field| key.contains(field))
-}
-
 #[derive(Default)]
-pub(super) struct SafeText {
+pub struct SafeText {
     tail: String,
     blocked: bool,
 }
 
 impl SafeText {
-    pub(super) fn push(&mut self, chunk: &str) -> Result<String, String> {
+    pub fn push(&mut self, chunk: &str) -> Result<String, String> {
         self.tail.push_str(chunk);
         if self.blocked || check(&self.tail).is_err() {
             self.blocked = true;
@@ -76,15 +94,22 @@ impl SafeText {
             return Err(PRIVATE.into());
         }
         let lower = self.tail.to_ascii_lowercase();
-        let pending = MARKERS
+        let pending = if let Some(prefix) = FIELDS
             .iter()
-            .filter_map(|m| (1..m.len()).rev().find(|&n| lower.ends_with(&m[..n])))
-            .max()
-            .unwrap_or(0);
+            .find_map(|&field| lower.trim_end().strip_suffix(field))
+        {
+            lower.len() - prefix.len()
+        } else {
+            MARKERS
+                .iter()
+                .filter_map(|m| (1..m.len()).rev().find(|&n| lower.ends_with(&m[..n])))
+                .max()
+                .unwrap_or(0)
+        };
         Ok(self.tail.drain(..self.tail.len() - pending).collect())
     }
 
-    pub(super) fn finish(self) -> Result<String, String> {
+    pub fn finish(self) -> Result<String, String> {
         if self.blocked {
             return Err(PRIVATE.into());
         }
@@ -102,6 +127,11 @@ mod tests {
             "api_key=test-private",
             "sk-proj-1111111111111111111111111111111111",
             "token=private",
+            "token = qa-value",
+            "cookie = sid=qa-value",
+            "Cookie\" : \"sid=qa-value",
+            "ToKen  \t: qa-value",
+            "token' : 'qa-value'",
             "secret: private",
             "Bearer xyz",
             "ghp_test-private",

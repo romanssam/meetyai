@@ -7,6 +7,27 @@ use url::Url;
 
 use super::{KnowledgeBase, Result};
 
+pub(super) fn public_link(link: &str) -> bool {
+    let Ok(url) = Url::parse(link) else {
+        return false;
+    };
+    let path = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
+    matches!(url.scheme(), "file" | "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && super::safety::check(&path).is_ok()
+        && [url.query(), url.fragment()]
+            .into_iter()
+            .flatten()
+            .all(|part| {
+                url::form_urlencoded::parse(part.as_bytes()).all(|(name, value)| {
+                    !super::safety::credential_field(&name)
+                        && super::safety::check(&name).is_ok()
+                        && super::safety::check(&value).is_ok()
+                })
+            })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SourceImport {
     pub key: String,
@@ -53,11 +74,12 @@ impl SourceImport {
             if fragment.time_ms.is_some_and(|ms| ms < 0) {
                 return Err("a fragment timecode must be nonnegative".into());
             }
-            if let Some(link) = &fragment.link {
-                let location = Url::parse(link)?;
-                if !matches!(location.scheme(), "file" | "http" | "https") {
-                    return Err("unsupported source link scheme".into());
-                }
+            if fragment
+                .link
+                .as_deref()
+                .is_some_and(|link| !public_link(link))
+            {
+                return Err("unsupported source link or embedded credentials".into());
             }
         }
         for target in &self.related {

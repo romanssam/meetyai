@@ -4,6 +4,7 @@ mod groups;
 mod import;
 mod provenance;
 mod recordings;
+pub mod safety;
 mod selection;
 mod settings;
 mod work;
@@ -16,7 +17,7 @@ pub use cards::{
     ContextSummary, EntryKind, MeetingCard, MeetingContext, MeetingEntry, MeetingSummary,
     ProjectContext,
 };
-pub use chat::{ChatMessage, Evidence};
+pub use chat::{ChatMessage, Evidence, MCP_CONNECTION_ERROR};
 pub use groups::MeetingGroup;
 pub use import::{SourceFragment, SourceImport};
 pub use recordings::Recording;
@@ -65,7 +66,9 @@ fn read_hit(row: &Row<'_>) -> rusqlite::Result<Hit> {
         source_key: row.get("source_key")?,
         revision: row.get("revision")?,
         recorded_at: row.get("recorded_at")?,
-        link: row.get("link")?,
+        link: row
+            .get::<_, Option<String>>("link")?
+            .filter(|s| import::public_link(s)),
         time_ms: row.get("time_ms")?,
         anchor_source: row.get("anchor_source")?,
         meeting_key: row.get("meeting_key")?,

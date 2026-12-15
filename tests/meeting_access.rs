@@ -136,6 +136,28 @@ fn yesterday_in_an_independent_meeting_finds_its_own_note() {
 }
 
 #[test]
+fn todays_agreement_in_a_linked_meeting_uses_its_own_note() {
+    let dir = tempdir().unwrap();
+    let mut db = KnowledgeBase::open(dir.path().join("today.sqlite"), "work").unwrap();
+    let a = db.create_meeting("А", None).unwrap();
+    let b = db.create_meeting_with("Б", None, None, Some(&a)).unwrap();
+    db.save_entry(
+        &a,
+        &note("old", "Вчера договорились о встрече"),
+        None,
+        false,
+    )
+    .unwrap();
+    let today = "Сегодня договорились о поставке";
+    db.save_entry(&b, &note("new", today), None, false).unwrap();
+    let query = "О чём мы договорились сегодня?";
+    let turn = begin(&db, &b, query);
+    let hits = db.search_for_turn(&b, turn, query, 1).unwrap();
+    assert_eq!(hits[0].quote, today);
+    assert_eq!(hits[0].meeting_key.as_ref(), Some(&b));
+}
+
+#[test]
 fn plain_text_transfer_across_meetings_requires_choice_and_hides_the_source() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("paste.sqlite");
@@ -591,6 +613,120 @@ fn local_source(key: &str) -> SourceImport {
             time_ms: None,
         }],
     }
+}
+
+#[test]
+fn copied_local_answer_and_citation_stay_bound_to_the_source_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("local-transfer.sqlite");
+    let mut db = KnowledgeBase::open(&path, "work").unwrap();
+    db.seed_context("project", "Проект", &[local_source("shared")])
+        .unwrap();
+    db.seed_context("other", "Другая область", &[]).unwrap();
+    let a = db.create_meeting("А", Some("project")).unwrap();
+    let b = db
+        .create_meeting_with("Б", Some("other"), None, Some(&a))
+        .unwrap();
+    let question = begin(&db, &a, "Какие условия?");
+    let source = db.search_ranked(&a, "shared", 1).unwrap().remove(0);
+    let citation = db.record_evidence(&a, question, &source).unwrap();
+    db.cite(&a, question, &[(1, citation)]).unwrap();
+    let answer = "Секретный регламент предусматривает исключение";
+    complete(&db, &a, question, answer);
+    drop(db);
+
+    let mut db = KnowledgeBase::open(&path, "work").unwrap();
+    let origin = db.messages(&a).unwrap()[1].origin;
+    assert_eq!(origin, Some(-question));
+    for text in [answer, source.quote.as_str()] {
+        assert_eq!(
+            db.check_paste(Some(&a), text).unwrap(),
+            Some((-question, "А".into()))
+        );
+        assert!(
+            db.save_entry(&a, &note("plain", text), None, false)
+                .is_err()
+        );
+        assert!(
+            db.begin_question(&a, text, None, None, None, false)
+                .is_err()
+        );
+        assert!(db.validate_shared(&[text], None, false).is_err());
+        assert_eq!(
+            db.check_paste(Some(&b), text).unwrap(),
+            Some((0, "другой встречи".into()))
+        );
+    }
+    db.save_entry(&a, &note("copy", answer), origin, false)
+        .unwrap();
+    db.save_entry(&a, &note("quote", &source.quote), Some(citation), false)
+        .unwrap();
+    assert_eq!(db.open_meeting(&a).unwrap().entries.len(), 2);
+    let follow = db
+        .begin_question(&a, "Уточни сроки", Some(question), None, None, false)
+        .unwrap();
+    complete(&db, &a, follow, "Секретный срок согласуют отдельно");
+    assert_eq!(db.messages(&a).unwrap()[3].origin, Some(-follow));
+    let past = begin(&db, &b, "Что решили в прошлый раз?");
+    let search = |db: &KnowledgeBase| {
+        db.search_for_turn(&b, past, "Секретный ограничен", 8)
+            .unwrap()
+    };
+    assert!(
+        search(&db)
+            .iter()
+            .all(|hit| hit.quote != answer && hit.quote != source.quote)
+    );
+    db.set_access("shared", false).unwrap();
+    drop(db);
+
+    let db = KnowledgeBase::open(&path, "work").unwrap();
+    assert!(db.open_meeting(&a).unwrap().entries.is_empty());
+    assert!(
+        db.messages(&a).unwrap()[1..]
+            .iter()
+            .all(|m| m.status == "restricted")
+    );
+    assert!(db.search(&a, Search::Text("Секретный")).unwrap().is_empty());
+    assert!(db.open_evidence(&a, citation).is_err());
+    assert!(
+        search(&db)
+            .iter()
+            .all(|hit| hit.quote != answer && hit.quote != source.quote)
+    );
+}
+
+#[test]
+fn revoked_origin_requires_confirmation_only_for_plain_text() {
+    let dir = tempdir().unwrap();
+    let mut db = KnowledgeBase::open(dir.path().join("revoked.sqlite"), "work").unwrap();
+    db.seed_context("project", "Проект", &[local_source("shared")])
+        .unwrap();
+    let key = db.create_meeting("Название встречи", None).unwrap();
+    let turn = begin(&db, &key, "Что выяснили?");
+    let source = db.search_ranked(&key, "shared", 1).unwrap().remove(0);
+    db.record_evidence(&key, turn, &source).unwrap();
+    let text = "Согласовали новый срок поставки";
+    complete(&db, &key, turn, text);
+    db.set_access("shared", false).unwrap();
+    assert_eq!(
+        db.check_paste(Some(&key), text).unwrap(),
+        Some((0, "другой встречи".into()))
+    );
+    let entry = note("own", text);
+    assert!(db.save_entry(&key, &entry, Some(-turn), true).is_err());
+    assert!(
+        db.begin_question(&key, "Вопрос", None, Some(-turn), Some(text), true)
+            .is_err()
+    );
+    assert_eq!(
+        db.save_entry(&key, &entry, None, false)
+            .unwrap_err()
+            .to_string(),
+        "Выберите источник вставки или подтвердите самостоятельный текст"
+    );
+    db.save_entry(&key, &entry, None, true).unwrap();
+    assert_eq!(db.open_meeting(&key).unwrap().entries[0].origin, None);
 }
 
 #[test]

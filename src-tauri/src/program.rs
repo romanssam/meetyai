@@ -33,6 +33,7 @@ const INVALID: &str =
 const CHANGED: &str = "Программа или параметры изменились. Проверьте подключение заново.";
 const START: &str = "Не удалось запустить программу. Проверьте файл и разрешения.";
 const FAILED: &str = "Программа завершилась с ошибкой или вернула неверный ответ.";
+pub(crate) const TIMEOUT: &str = "Превышено время ожидания программы.";
 const LIMIT: &str = "Превышен допустимый объём данных программы.";
 const CLAUDE_ARGS: &[&str] = &[
     "--print",
@@ -324,7 +325,7 @@ impl Process {
             return Err("Запрос отменён.".into());
         }
         if Instant::now() >= self.deadline {
-            return Err("Превышено время ожидания программы.".into());
+            return Err(TIMEOUT.into());
         }
         Ok(())
     }

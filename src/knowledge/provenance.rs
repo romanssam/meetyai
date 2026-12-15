@@ -41,8 +41,10 @@ fn pasted(
              UNION ALL SELECT 0,NULL,m.id,m.id,f.quote FROM meetings m
                 JOIN fragments f ON f.meeting_id=m.id WHERE m.workspace=?1 AND f.kind='prepared'
          )
-         SELECT DISTINCT CASE WHEN m.key=?2 AND (t.origin=0 OR a.status='completed') THEN t.origin ELSE 0 END AS origin,t.body,
-             CASE WHEN m.key=?2 THEN o.name ELSE 'другой встречи' END,m.key IS ?2 AS own
+         SELECT DISTINCT CASE WHEN m.key IS NOT ?2 OR a.status IS NOT 'completed' THEN 0
+             WHEN t.origin IN (SELECT origin FROM local_source_transfers) THEN -t.message_id
+             ELSE t.origin END AS origin,t.body,
+             o.name,m.key IS ?2 AS own
          FROM shown t
          JOIN meetings m ON m.id=t.meeting_id JOIN meetings o ON o.id=t.owner_id
          LEFT JOIN chat_messages a ON a.id=t.message_id
@@ -55,8 +57,8 @@ fn pasted(
         let body: String = row.get(1)?;
         if quotes_excerpt(text, &body) {
             let origin: i64 = row.get(0)?;
-            if origin == 0
-                || conn.query_row(
+            if origin != 0
+                && conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM available_transfers WHERE origin=?1)",
                     [origin],
                     |row| row.get::<_, bool>(0),
@@ -64,7 +66,7 @@ fn pasted(
             {
                 return Ok(Some((origin, row.get(2)?)));
             }
-            return Err("Источник совпадающего фрагмента недоступен".into());
+            return Ok(Some((0, "другой встречи".into())));
         }
     }
     Ok(None)
@@ -75,12 +77,21 @@ pub(super) fn require_choice(
     workspace: &str,
     meeting: Option<&str>,
     text: &str,
-    repeating_question: bool,
+    question_mode: Option<&str>,
 ) -> Result<()> {
-    if pasted(conn, workspace, meeting, text, repeating_question)?.is_some() {
-        return Err("Выберите источник вставки или подтвердите самостоятельный текст".into());
+    let Some((origin, _)) = pasted(conn, workspace, meeting, text, question_mode.is_some())? else {
+        return Ok(());
+    };
+    if question_mode == Some("legacy") && origin < 0 && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_messages a WHERE a.id=-?1
+            AND a.id=(SELECT max(id) FROM chat_messages WHERE meeting_id=a.meeting_id AND role='assistant')
+            AND NOT EXISTS(SELECT 1 FROM main.transfers WHERE origin=?1))",
+        [origin],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
     }
-    Ok(())
+    Err("Выберите источник вставки или подтвердите самостоятельный текст".into())
 }
 
 impl KnowledgeBase {
@@ -99,7 +110,7 @@ impl KnowledgeBase {
         }
         if !confirmed_independent {
             for value in values {
-                require_choice(&self.conn, &self.workspace, None, value, false)?;
+                require_choice(&self.conn, &self.workspace, None, value, None)?;
             }
         }
         Ok(())

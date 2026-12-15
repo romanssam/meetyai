@@ -16,8 +16,9 @@ use serde::Serialize;
 type Pending = (Codex, Receiver<Result<Server, String>>);
 static LOCAL: Mutex<Option<Pending>> = Mutex::new(None);
 static STOPPING: AtomicBool = AtomicBool::new(false);
-const CLOSED: &str = "Codex App Server закрыл соединение. Проверьте вход и повторите запрос.";
-const TIMEOUT: &str = "Истекло время ожидания Codex. Повторите запрос.";
+pub(crate) const CLOSED: &str =
+    "Codex App Server закрыл соединение. Проверьте вход и повторите запрос.";
+pub(crate) const TIMEOUT: &str = "Истекло время ожидания Codex. Повторите запрос.";
 const PROTOCOL: &str = "Установленный Codex вернул несовместимый ответ App Server.";
 const STARTUP: Duration = Duration::from_secs(25);
 const NO_ACCESS: &str = "Проверьте регистрацию и разрешения MCP-сервера в Codex.";

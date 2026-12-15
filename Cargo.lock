@@ -2193,6 +2193,7 @@ name = "meetyai"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",

@@ -72,6 +72,57 @@ fn doc(key: &str) -> SourceImport {
 }
 
 #[test]
+fn citations_never_store_or_reveal_credentials_in_source_links() {
+    let dir = tempdir().unwrap();
+    let mut db = KnowledgeBase::open(dir.path().join("links.sqlite"), "test").unwrap();
+    let mut source = doc("tasks");
+    source.fragments[0].link = Some("https://example.test/docs/task-42?tab=docs#part".into());
+    db.seed_context("demo", "Demo", &[source]).unwrap();
+    for url in [
+        "https://example.test/?token=qa-value",
+        "https://example.test/?%61pi_key=qa-value",
+        "https://example.test/#access_token=qa-value",
+        "https://example.test/?data=Bearer%20qa-value",
+        "https://example.test/#query=cookie%3A%20qa-value",
+        "https://example.test/archive/ghp_qa-value",
+        "https://example.test/docs;token=qa-value",
+        "https://example.test/docs%3Btoken%3Dqa-value",
+        "https://user:qa-value@example.test/",
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("qa.sqlite");
+        let mut db = KnowledgeBase::open(&path, "test").unwrap();
+        let mut source = doc("spec");
+        source.fragments[0].link = Some(url.into());
+        assert!(db.seed_context("demo", "Demo", &[source]).is_err());
+        db.seed_context("demo", "Demo", &[doc("spec")]).unwrap();
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "UPDATE fragments SET link=?1 WHERE source_id IS NOT NULL",
+            [url],
+        )
+        .unwrap();
+        let key = db.create_meeting("Test", Some("demo")).unwrap();
+        let turn = db
+            .begin_question(&key, "API", None, None, None, false)
+            .unwrap();
+        let hit = db.search(&key, Search::Exact("spec")).unwrap().remove(0);
+        let id = db.record_evidence(&key, turn, &hit).unwrap();
+        db.cite(&key, turn, &[(1, id)]).unwrap();
+        assert!(
+            raw.query_one("SELECT link FROM chat_evidence WHERE id=?1", [id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+            .is_none()
+        );
+        raw.execute("UPDATE chat_evidence SET link=?1 WHERE id=?2", (url, id))
+            .unwrap();
+        assert!(db.open_evidence(&key, id).unwrap().link.is_none());
+    }
+}
+
+#[test]
 fn membership_direct_link_and_collapse_survive_restarts_and_respect_workspace() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("groups.sqlite");

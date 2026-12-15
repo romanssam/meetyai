@@ -35,6 +35,26 @@ SELECT m.*,m.withdrawn=0 AND NOT EXISTS (
 ) AS readable
 FROM chat_messages m;
 
+CREATE TEMP VIEW local_source_transfers AS
+SELECT e.id AS origin,a.id AS message_id,a.meeting_id,a.meeting_id AS owner_id,e.quote AS body
+FROM chat_evidence e JOIN chat_messages a ON a.id=e.assistant_id
+WHERE e.kind NOT IN ('mcp','prepared') AND (e.owner_id IS NULL OR
+    (e.owner_id=a.meeting_id AND (e.anchor_revision IS NOT NULL OR e.kind='message')));
+
+CREATE TEMP VIEW transfers AS
+SELECT * FROM main.transfers
+UNION ALL
+SELECT * FROM local_source_transfers
+UNION ALL
+SELECT -m.id,m.id,m.meeting_id,m.meeting_id,m.body FROM chat_messages m
+WHERE EXISTS (
+    SELECT 1 FROM chat_dependencies d JOIN local_source_transfers t ON t.origin=d.evidence_id
+    WHERE d.message_id=m.id
+)
+AND NOT EXISTS (
+    SELECT 1 FROM main.transfers t WHERE t.message_id=m.id AND t.origin<0
+);
+
 CREATE TEMP VIEW available_transfers AS
 SELECT t.* FROM transfers t
 JOIN readable_messages m ON m.id=t.message_id AND m.readable AND m.status='completed'
