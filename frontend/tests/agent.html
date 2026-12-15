@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ru">
+  <head><meta charset="UTF-8"></head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { createAgent } from "@ui-sdk/react/agent";
+
+      if (Array.isArray(window.rooms)) {
+        window.agent = createAgent({ allow: step => !step.confirm || window.approved === true });
+        await import("../main.tsx");
+      }
+    </script>
+  </body>
+</html>

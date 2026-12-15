@@ -1,4 +1,9 @@
 import { useState } from "react";
+import { Button } from "@ui-sdk/react/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
+import { DrawerBackdrop, DrawerClose, DrawerContent } from "@ui-sdk/react/drawer";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
 import type { Group, Library, Summary } from "../domain/meeting";
 import { meetings } from "../infrastructure/meetings";
 import { Dialog } from "./Dialog";
@@ -8,10 +13,10 @@ import { useSharedPaste } from "./Paste";
 
 type Menu = { type: "group" | "rename"; group?: Group } | { type: "chat" | "delete"; room: Summary };
 
-export function Sidebar({ library, activeKey, busy, go, change, remove, settings }: {
+export function Sidebar({ library, activeKey, busy, go, change, remove, settings, inDrawer }: {
   library: Library; activeKey?: string; busy: boolean; go: (key?: string, group?: string) => void;
   change: (library: Library) => void; remove: (room: Summary) => Promise<void>;
-  settings: () => void;
+  settings: () => void; inDrawer: boolean;
 }) {
   const [menu, setMenu] = useState<Menu>();
   const [name, setName] = useState("");
@@ -47,57 +52,68 @@ export function Sidebar({ library, activeKey, busy, go, change, remove, settings
   function row(room: Summary) {
     const title = uniqueName(room, rooms);
     return <div className="chat-row" key={room.key}>
-      <button aria-current={activeKey === room.key} onClick={() => go(room.key)} disabled={disabled || activeKey === room.key}>
+      <Button aria-current={activeKey === room.key} onClick={() => go(room.key)} disabled={disabled || activeKey === room.key}>
         <Icon name={room.linkedKey ? "chain" : "transcript"} size={17}/>
-        <span>{title}<small>{room.contextName || "Автопоиск"}</small></span>
-      </button>
-      <button aria-label={"Меню чата " + title} disabled={disabled} onClick={() => {
+        <span title={room.contextName ? title + " · " + room.contextName : title}>{title}</span>
+      </Button>
+      <Button aria-label={"Меню чата " + title} disabled={disabled} onClick={() => {
         setGroup(room.groupKey);
         setMenu({ type: "chat", room });
-      }}><Icon name="more" size={18}/></button>
+      }}><Icon name="more" size={18}/></Button>
     </div>;
   }
   function section(group: Group) {
     const title = uniqueName(group, groups);
     const items = rooms.filter(item => item.groupKey === group.key);
-    return <section className="meeting-group" key={group.key}>
+    return <Collapsible className="meeting-group" render={<section/>} key={group.key} open={!group.collapsed} disabled={disabled}
+      onOpenChange={(open, details) => {
+        details.cancel();
+        void run(() => meetings.group(group.key, group.name, !open));
+      }}>
       <div className="group-row">
-        <button aria-expanded={!group.collapsed} aria-label={(group.collapsed ? "Развернуть" : "Свернуть") + " группу " + title}
-          disabled={disabled} onClick={() => void run(() => meetings.group(group.key, group.name, !group.collapsed))}>
-          <Icon name="chevron" size={15}/><span>{title}</span><small>{items.length}</small>
-        </button>
-        <button aria-label={"Новая встреча в группе " + title} disabled={disabled} onClick={() => go(undefined, group.key)}><Icon name="add"/></button>
-        <button aria-label={"Меню группы " + title} disabled={disabled} onClick={() => groupMenu(group)}><Icon name="more" size={18}/></button>
+        <CollapsibleTrigger aria-label={(group.collapsed ? "Развернуть" : "Свернуть") + " группу " + title}>
+          <Icon name="folder" size={17}/><span>{title}</span><small>{items.length}</small>
+        </CollapsibleTrigger>
+        <Button aria-label={"Новая встреча в группе " + title} disabled={disabled} onClick={() => go(undefined, group.key)}><Icon name="add"/></Button>
+        <Button aria-label={"Меню группы " + title} disabled={disabled} onClick={() => groupMenu(group)}><Icon name="more" size={18}/></Button>
       </div>
-      <div className="group-items" inert={group.collapsed} aria-hidden={group.collapsed}><div>{items.map(row)}</div></div>
-    </section>;
+      <CollapsiblePanel className="group-items"><div>{items.map(row)}</div></CollapsiblePanel>
+    </Collapsible>;
   }
   const group = menu && "group" in menu ? menu.group : undefined;
   const room = menu && "room" in menu ? menu.room : undefined;
+  const sidebar = <aside className="sidebar">
+    {inDrawer && <div className="wordmark">
+      <BrandMark/><span>Meety<span className="wordmark-ai">AI</span></span>
+      <DrawerClose className="icon-button" aria-label="Закрыть список"><Icon name="close"/></DrawerClose>
+    </div>}
+    <Button className="new-meeting" onClick={() => go()} disabled={disabled}><Icon name="edit"/>Новая встреча<Icon name="add" size={18}/></Button>
+    <div className="section-heading">
+      <h2>Встречи</h2>
+      <Button className="icon-button" title="Создать группу" aria-label="Создать группу" disabled={disabled} onClick={() => groupMenu()}><Icon name="folderAdd" size={18}/></Button>
+    </div>
+    <nav aria-label="Сохранённые встречи">
+      {rooms.filter(item => !item.groupKey).map(row)}
+      {!rooms.length && <p className="no-meetings">Здесь появятся ваши встречи</p>}
+      {groups.length > 0 && <h3>Группы</h3>}
+      {groups.map(section)}
+    </nav>
+    {error && !menu && <p role="alert">{error}</p>}
+    <Button className="open-settings" disabled={disabled} onClick={settings}><Icon name="settings" size={18}/>Настройки</Button>
+  </aside>;
   return <>
-    <aside className="sidebar">
-      <div className="wordmark"><BrandMark/><span>Meety<span className="wordmark-ai">AI</span></span></div>
-      <button className="primary" onClick={() => go()} disabled={disabled}><Icon name="add" size={20}/>Новая встреча</button>
-      <div className="section-heading">
-        <h2>Сохранённые встречи</h2>
-        <button className="icon-button" title="Создать группу" aria-label="Создать группу" disabled={disabled} onClick={() => groupMenu()}><Icon name="folder" size={18}/></button>
-      </div>
-      <nav aria-label="Сохранённые встречи">
-        {groups.map(section)}
-        <h3>Без группы</h3>
-        {rooms.filter(item => !item.groupKey).map(row)}
-      </nav>
-      {error && !menu && <p role="alert">{error}</p>}
-      <button className="open-settings" disabled={disabled} onClick={settings}><Icon name="settings" size={18}/>Настройки</button>
-      <footer><Icon name="database" size={17}/><span>Локальная база<small>accountingsystemfrontend</small></span></footer>
-    </aside>
+    {inDrawer ? <>
+      <DrawerBackdrop/>
+      <DrawerContent className="meeting-drawer" aria-label="Встречи">{sidebar}</DrawerContent>
+    </> : sidebar}
     {(cleanup.pending > 0 || cleanup.retryable || cleanup.warnings.length > 0) && <div className="cleanup" role="status">
       <div>{cleanup.warnings.map(warning => <p key={warning}>{warning}</p>)}
         {cleanup.pending > 0 && <p>Не удалось удалить все файлы. Осталось заданий · {cleanup.pending}</p>}
       </div>
-      {(cleanup.pending > 0 || cleanup.retryable) && <button className="small-action" disabled={disabled} onClick={() => void run(meetings.retryCleanup)}>Повторить очистку</button>}
-      {!cleanup.pending && !cleanup.retryable && <button className="icon-button" aria-label="Скрыть предупреждение"
-        onClick={() => change({ ...library, cleanup: { ...cleanup, warnings: [] } })}><Icon name="close"/></button>}
+      {(cleanup.pending > 0 || cleanup.retryable) && <Button className="small-action" disabled={disabled}
+        data-agent-confirm="Повторить удаление оставшихся файлов встреч." onClick={() => void run(meetings.retryCleanup)}>Повторить очистку</Button>}
+      {!cleanup.pending && !cleanup.retryable && <Button className="icon-button" aria-label="Скрыть предупреждение"
+        onClick={() => change({ ...library, cleanup: { ...cleanup, warnings: [] } })}><Icon name="close"/></Button>}
     </div>}
     {menu && <Dialog close={() => { if (!saving) close(); }}
       title={menu.type === "delete" ? "Удалить чат?" : room ? uniqueName(room, rooms)
@@ -108,22 +124,27 @@ export function Sidebar({ library, activeKey, busy, go, change, remove, settings
         void run(() => meetings.group(group?.key ?? null, name.trim(), group?.collapsed ?? false,
           transfer.confirmedValues(name).map(value => value.trim())));
       }}>
-        <label>Название группы<input autoFocus required maxLength={150} value={name} onChange={event => setName(event.target.value)}
-          onPaste={event => transfer.paste(event, setName)}/></label>
-        <button className="primary" disabled={disabled || transfer.busy || !name.trim()}>{group ? "Сохранить" : "Создать"}</button>
+        <Field>
+          <FieldLabel>Название группы</FieldLabel>
+          <Input autoFocus required maxLength={150} value={name} onValueChange={setName} onPaste={event => transfer.paste(event, setName)}/>
+        </Field>
+        <Button type="submit" className="primary" data-agent-confirm="Сохранить группу встреч"
+          disabled={disabled || transfer.busy || !name.trim()}>{group ? "Сохранить" : "Создать"}</Button>
       </form>}
       {menu.type === "group" && group && <>
         <p>При удалении группы все её чаты перейдут в «Без группы».</p>
         <div className="dialog-actions">
-          <button className="small-action" disabled={disabled} onClick={() => setMenu({ type: "rename", group })}>Переименовать</button>
-          <button className="cancel" disabled={disabled} onClick={() => void run(() => meetings.removeGroup(group.key))}><Icon name="trash"/>Удалить группу</button>
+          <Button className="small-action" disabled={disabled} onClick={() => setMenu({ type: "rename", group })}>Переименовать</Button>
+          <Button className="cancel" disabled={disabled} data-agent-confirm={`Удалить группу «${uniqueName(group, groups)}» и перенести чаты в «Без группы».`}
+            onClick={() => void run(() => meetings.removeGroup(group.key))}><Icon name="trash"/>Удалить группу</Button>
         </div>
       </>}
       {menu.type === "chat" && room && <div className="fields">
         <GroupField groups={groups} label="Переместить в группу" value={groupKey} change={setGroup}/>
         <div className="dialog-actions">
-          <button className="cancel" disabled={disabled} onClick={() => setMenu({ type: "delete", room })}><Icon name="trash"/>Удалить чат</button>
-          <button className="primary" disabled={disabled || room.groupKey === groupKey} onClick={() => void run(() => meetings.move(room.key, groupKey))}>Переместить</button>
+          <Button className="cancel" disabled={disabled} onClick={() => setMenu({ type: "delete", room })}><Icon name="trash"/>Удалить чат</Button>
+          <Button className="primary" disabled={disabled || room.groupKey === groupKey} data-agent-confirm="Переместить чат в другую группу"
+            onClick={() => void run(() => meetings.move(room.key, groupKey))}>Переместить</Button>
         </div>
       </div>}
       {menu.type === "delete" && room && <>
@@ -135,8 +156,9 @@ export function Sidebar({ library, activeKey, busy, go, change, remove, settings
           <li>Файлы звука и расшифровки, которые принадлежат чату</li>
         </ul>
         <div className="dialog-actions">
-          <button className="small-action" autoFocus disabled={disabled} onClick={close}>Отмена</button>
-          <button className="danger" disabled={disabled} onClick={() => void run(() => remove(room))}>{saving ? "Удаляем…" : "Удалить чат"}</button>
+          <Button className="small-action" autoFocus disabled={disabled} onClick={close}>Отмена</Button>
+          <Button className="danger" disabled={disabled} data-agent-confirm={`Удалить чат «${uniqueName(room, rooms)}» со всеми материалами и записями.`}
+            onClick={() => void run(() => remove(room))}>{saving ? "Удаляем…" : "Удалить чат"}</Button>
         </div>
       </>}
       {error && <p role="alert">{error}</p>}

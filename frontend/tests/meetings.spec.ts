@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { createAgent } from "@ui-sdk/react/agent";
+import { choose } from "./choose";
 import type { Addition, Ask, Evidence, Library, Meeting, StreamEvent } from "../domain/meeting";
 import type { Agent, Server, Settings } from "../domain/settings";
 
@@ -13,8 +15,13 @@ type Arguments = {
 
 declare global {
   interface Window {
+    agent: ReturnType<typeof createAgent>;
+    approved?: boolean;
     requestClose: () => Promise<void>;
     destroyed: number;
+    windowActions: string[];
+    maximized: boolean;
+    failWindowAction?: boolean;
     rooms: Meeting[];
     savedSettings: Settings;
     codexServers?: Server[];
@@ -22,12 +29,13 @@ declare global {
     ambiguousText?: string;
     checkedPrograms: string[];
     confirmations: Record<string, string[] | undefined>;
+    copied?: { text: string; origin: string };
     lastEntry?: Addition;
     runs: { input: Ask; channel: Channel; finish: (meeting: Meeting) => void }[];
   }
 }
 
-async function workspace(page: Page) {
+async function workspace(page: Page, url = "/") {
   await page.setViewportSize({ width: 1260, height: 800 });
   await page.addInitScript(() => {
     window.runs = [];
@@ -48,6 +56,9 @@ async function workspace(page: Page) {
     };
     const callbacks: Array<() => Promise<void>> = [];
     const closeHandlers = new Set<number>();
+    Object.defineProperty(window, "isTauri", { value: true });
+    window.windowActions = [];
+    window.maximized = false;
     window.destroyed = 0;
     window.requestClose = async () => {
       if (!closeHandlers.size) throw Error("Нет обработчика закрытия");
@@ -64,7 +75,19 @@ async function workspace(page: Page) {
           if (args.event === "tauri://close-requested") closeHandlers.add(args.handler);
           return args.handler;
         }
-        if (command === "plugin:window|destroy") window.destroyed++;
+        if (command === "plugin:window|is_maximized") return window.maximized;
+        if (command.startsWith("plugin:window|")) {
+          const action = command.slice("plugin:window|".length);
+          window.windowActions.push(action);
+          if (window.failWindowAction) throw Error("Действие недоступно");
+          if (action === "toggle_maximize") {
+            window.maximized = !window.maximized;
+            window.dispatchEvent(new Event("resize"));
+          }
+          if (action === "close") return window.requestClose();
+          if (action === "destroy") window.destroyed++;
+          return;
+        }
         if (command.startsWith("plugin:")) return;
         if (command === "devices") return { pageId: 7, inputs: [], outputs: [{ id: "out", name: "Тестовый выход" }] };
         if (command === "get_settings") return structuredClone(window.savedSettings);
@@ -167,8 +190,287 @@ async function workspace(page: Page) {
       },
     } });
   });
-  await page.goto("/");
+  await page.goto(url);
 }
+
+test("агент видит поля встречи, заполняет их и запрашивает подтверждение создания", async ({ page }) => {
+  await workspace(page, "/frontend/tests/agent.html");
+  await expect(page.getByLabel("Название встречи")).toBeVisible();
+  const fields = await page.evaluate(() => window.agent.snapshot().filter(item => !item.offPage));
+  expect(fields.filter(item => !item.label)).toEqual([]);
+  expect(fields.map(item => item.label)).toEqual(expect.arrayContaining([
+    "Название встречи", "Группа", "Текст контекста", "Начать встречу",
+  ]));
+  const filled = await page.evaluate(() => window.agent.act({ steps: [
+    { ref: "Название встречи", action: "setValue", args: ["Обсуждение релиза"] },
+    { ref: "Текст контекста", action: "setValue", args: ["Согласовать дату"] },
+  ] }));
+  expect(filled.ok, filled.error?.message).toBe(true);
+  await expect(page.getByLabel("Название встречи")).toHaveValue("Обсуждение релиза");
+  await expect(page.getByLabel("Текст контекста")).toHaveValue("Согласовать дату");
+  const create = () => page.evaluate(() => window.agent.act({ steps: [{ ref: "Начать встречу", action: "press" }] }));
+  expect((await create()).ok).toBe(false);
+  expect(await page.evaluate(() => window.rooms.length)).toBe(2);
+  await page.evaluate(() => { window.approved = true; });
+  const result = await create();
+  expect(result.ok, result.error?.message).toBe(true);
+  await expect(page.getByRole("heading", { name: "Обсуждение релиза" })).toBeVisible();
+  expect(await page.evaluate(() => window.rooms.length)).toBe(3);
+});
+
+test("агент находит и открывает встречу по названию в окне поиска", async ({ page }) => {
+  await workspace(page, "/frontend/tests/agent.html");
+  await expect(page.getByRole("button", { name: "Поиск встреч" })).toBeVisible();
+  const choice = await page.evaluate(async () => {
+    const result = await window.agent.act({ steps: [
+      { ref: "Поиск встреч", action: "press" },
+      { ref: "Название встречи или группы", action: "setQuery", args: ["Обсуждение · c"] },
+    ] });
+    if (!result.ok) throw Error(result.error?.message);
+    return window.agent.snapshot().find(entry => entry.component === "command" && !entry.offPage);
+  });
+  expect(choice?.items).toHaveLength(1);
+  expect(choice?.items?.[0].label).toContain("Обсуждение · c");
+  const opened = await page.evaluate(({ ref, text }) =>
+    window.agent.act({ steps: [{ ref, action: "run", args: [text] }] }),
+  { ref: choice!.ref, text: choice!.items![0].label });
+  expect(opened.ok, opened.error?.message).toBe(true);
+  await expect(page.getByRole("button", { name: /^Обсуждение · c/ })).toHaveAttribute("aria-current", "true");
+});
+
+test("поиск по группе с клавиатуры и переход с черновиком заметки", async ({ page }) => {
+  await workspace(page);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("Создать группу").click();
+  await page.getByLabel("Название группы").fill("Планирование");
+  await button("Создать").click();
+  await button("Новая встреча в группе Планирование").click();
+  await page.getByLabel("Название встречи").fill("Обсуждаем задачи");
+  await button("Начать встречу").click();
+  await expect(page.getByRole("heading", { name: "Обсуждаем задачи" })).toBeVisible();
+  await page.keyboard.press("Control+k");
+  const query = page.getByLabel("Название встречи или группы");
+  await expect(query).toBeFocused();
+  await query.fill("планир");
+  await expect(page.getByRole("option")).toHaveCount(1);
+  await expect(page.getByRole("option")).toContainText("Обсуждаем задачи");
+  await query.fill("ничего");
+  await expect(page.getByText(/Совпадений нет/)).toBeVisible();
+  await query.fill("Обсуждение");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await query.press("ArrowDown");
+  await query.press("Enter");
+  await expect(page.getByRole("heading", { name: "Обсуждение", exact: true })).toBeVisible();
+  await page.getByLabel("Текст заметки").fill("Помнить о сроках");
+  await button("Поиск встреч").click();
+  await query.fill("задачи");
+  await query.press("Enter");
+  await expect(page.getByRole("dialog", { name: "Сохранить изменения встречи?" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByLabel("Текст заметки")).toHaveValue("Помнить о сроках");
+});
+
+test("переход из поиска и крестик защищают текст новой встречи", async ({ page }) => {
+  await workspace(page);
+  const name = page.getByLabel("Название встречи", { exact: true });
+  await name.fill("Не терять");
+  await page.keyboard.press("Control+k");
+  const query = page.getByLabel("Название встречи или группы");
+  await query.fill("Обсуждение");
+  await query.press("Enter");
+  await page.getByRole("button", { name: "Продолжить редактирование" }).click();
+  await expect(name).toHaveValue("Не терять");
+  await page.getByRole("button", { name: "Закрыть окно" }).click();
+  await expect(page.getByRole("dialog", { name: "Оставить черновик встречи?" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(name).toHaveValue("Не терять");
+  expect(await page.evaluate(() => window.destroyed)).toBe(0);
+});
+
+test("сворачивание панелей сохраняет заметку, подсказка только заполняет поле вопроса", async ({ page }) => {
+  await workspace(page);
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  const notes = page.getByLabel("Текст заметки");
+  const toggle = page.getByRole("button", { name: "Заметки", exact: true });
+  await notes.fill("Договорились");
+  await toggle.click();
+  await expect(notes).toBeHidden();
+  await page.getByRole("button", { name: "Скрыть встречи" }).click();
+  await expect(page.getByRole("navigation", { name: "Сохранённые встречи" })).toBeHidden();
+  await page.getByRole("button", { name: "Составь повестку встречи" }).click();
+  await expect(page.getByLabel("Вопрос")).toHaveValue("Составь повестку встречи");
+  await expect(page.getByLabel("Вопрос")).toBeFocused();
+  expect(await page.evaluate(() => window.runs.length)).toBe(0);
+  await page.getByRole("button", { name: "Показать встречи" }).click();
+  await toggle.click();
+  await expect(notes).toHaveValue("Договорились");
+  await toggle.click();
+  await page.setViewportSize({ width: 600, height: 540 });
+  await toggle.click();
+  await expect(notes).toBeVisible();
+  await page.setViewportSize({ width: 1240, height: 800 });
+  await expect(notes).toBeVisible();
+  await expect(notes).toHaveValue("Договорились");
+});
+
+test("панель окна обрабатывает двойной щелчок, команды с клавиатуры и смену размера в Windows", async ({ page }) => {
+  await workspace(page);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const drag = page.locator(".window-drag");
+  const position = { x: 40, y: 18 };
+  await drag.click({ button: "right", position });
+  await drag.dblclick({ position });
+  await button("Восстановить окно").press("Enter");
+  await button("Развернуть окно").click();
+  await expect(button("Восстановить окно")).toBeVisible();
+  await page.evaluate(() => {
+    window.maximized = false;
+    window.dispatchEvent(new Event("resize"));
+  });
+  await expect(button("Развернуть окно")).toBeVisible();
+  await button("Свернуть окно").press("Space");
+  expect(await page.evaluate(() => window.windowActions)).toEqual([
+    "start_dragging", "toggle_maximize", "toggle_maximize", "toggle_maximize", "minimize",
+  ]);
+});
+
+test("отказ оконной команды не блокирует повторную попытку", async ({ page }) => {
+  await workspace(page);
+  await page.evaluate(() => { window.failWindowAction = true; });
+  await page.getByRole("button", { name: "Развернуть окно" }).click();
+  await expect(page.getByRole("alert")).toContainText("Не удалось выполнить действие с окном");
+  await expect(page.getByRole("button", { name: "Поиск встреч" })).toBeVisible();
+  await page.getByRole("alert").getByRole("button", { name: "Скрыть" }).click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.evaluate(() => { window.failWindowAction = false; });
+  await page.getByRole("button", { name: "Развернуть окно" }).click();
+  await expect(page.getByRole("button", { name: "Восстановить окно" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("подтверждённое агенту закрытие окна оставляет право отменить выход с черновиком", async ({ page }) => {
+  await workspace(page, "/frontend/tests/agent.html");
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  const note = page.getByLabel("Текст заметки");
+  await note.fill("Уточнить сроки");
+  const labels = await page.evaluate(() => window.agent.snapshot().map(entry => entry.label));
+  expect(labels).toEqual(expect.arrayContaining(["Свернуть окно", "Развернуть окно", "Закрыть окно"]));
+  const close = () => page.evaluate(() => window.agent.act({ steps: [{ ref: "Закрыть окно", action: "press" }] }));
+  expect((await close()).ok).toBe(false);
+  expect(await page.evaluate(() => window.windowActions)).toEqual([]);
+  await page.evaluate(() => { window.approved = true; });
+  expect((await close()).ok).toBe(true);
+  await expect(page.getByRole("dialog", { name: "Сохранить изменения встречи?" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(note).toHaveValue("Уточнить сроки");
+  expect(await page.evaluate(() => window.windowActions)).toEqual(["close"]);
+  await page.getByRole("button", { name: "Закрыть окно" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Сохранить встречу" }).click();
+  await expect.poll(() => page.evaluate(() => window.destroyed)).toBe(1);
+  expect(await page.evaluate(() => window.lastEntry?.text)).toBe("Уточнить сроки");
+});
+
+test("агент меняет черновики, но отправка, сохранение и захват требуют подтверждения", async ({ page }) => {
+  await workspace(page, "/frontend/tests/agent.html");
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await expect(page.getByLabel("Вопрос")).toBeVisible();
+  const blocked = async (ref: string) => {
+    const result = await page.evaluate(name => window.agent.act({ steps: [{ ref: name, action: "press" }] }), ref);
+    expect(result.ok, ref).toBe(false);
+    expect(result.error?.message).toContain("The person said no");
+  };
+  const draft = await page.evaluate(() => window.agent.act({ steps: [
+    { ref: "Вопрос", action: "setValue", args: ["Когда релиз?"] },
+    { ref: "Текст заметки", action: "setValue", args: ["Проверить в пятницу"] },
+  ] }));
+  expect(draft.ok, draft.error?.message).toBe(true);
+  await expect(page.getByLabel("Вопрос")).toHaveValue("Когда релиз?");
+  await expect(page.getByLabel("Текст заметки")).toHaveValue("Проверить в пятницу");
+  await blocked("Отправить");
+  await blocked("Сохранить заметку");
+  await blocked("Сохранить встречу");
+  expect(await page.evaluate(() => [window.runs.length, window.rooms[0].entries.length])).toEqual([0, 0]);
+  await page.getByRole("button", { name: "Расшифровка", exact: true }).click();
+  const output = page.getByRole("combobox", { name: "Системный звук" });
+  await expect(output).toBeEnabled();
+  const selected = await page.evaluate(() => window.agent.act({ steps: [
+    { ref: "Системный звук", action: "setValue", args: ["Тестовый выход"] },
+  ] }));
+  expect(selected.ok, selected.error?.message).toBe(true);
+  await expect(output).toHaveText("Тестовый выход");
+  await expect(page.getByRole("button", { name: "Начать", exact: true })).toBeEnabled();
+  await blocked("Начать");
+  await page.getByRole("button", { name: "Настройки", exact: true }).click();
+  await page.getByRole("tab", { name: "Звук" }).click();
+  const duration = page.getByRole("combobox", { name: "Длительность выделения" });
+  await expect(duration).toBeVisible();
+  const adjusted = await page.evaluate(() => window.agent.act({ steps: [
+    { ref: "Длительность выделения", action: "setValue", args: ["30 секунд"] },
+  ] }));
+  expect(adjusted.ok, adjusted.error?.message).toBe(true);
+  await expect(duration).toHaveText("30 секунд");
+  await blocked("Сохранить");
+  expect(await page.evaluate(() => window.savedSettings.audio.lookback)).toBe(20);
+});
+
+test("таймкод заметки отклоняет отрицательное время и сохраняет миллисекунды", async ({ page }) => {
+  await workspace(page);
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await page.getByLabel("Текст заметки").fill("Проверить дату");
+  await page.getByRole("button", { name: "Источник или таймкод" }).click();
+  const seconds = page.getByLabel("Момент встречи в секундах");
+  const save = page.getByRole("button", { name: "Сохранить заметку" });
+  await seconds.pressSequentially("-1");
+  await save.click();
+  await expect(seconds).toHaveValue("-1");
+  await page.getByRole("button", { name: "Сохранить встречу" }).click();
+  await expect(page.getByRole("alert")).toContainText("не может быть отрицательным");
+  expect(await page.evaluate(() => window.lastEntry)).toBeUndefined();
+  await seconds.clear();
+  await seconds.pressSequentially("0.001");
+  await save.click();
+  await expect.poll(() => page.evaluate(() => window.lastEntry?.timeMs)).toBe(1);
+  await expect(seconds).toHaveValue("");
+});
+
+test("при минимальной ширине список встреч открывается мышью, Escape возвращает фокус", async ({ page }) => {
+  await workspace(page);
+  await page.setViewportSize({ width: 600, height: 540 });
+  const menu = page.getByRole("button", { name: "Встречи", exact: true });
+  await menu.click();
+  await expect(page.getByRole("button", { name: "Закрыть список" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await page.getByRole("button", { name: "Заметки", exact: true }).click();
+  await page.getByLabel("Текст заметки").fill("Обсудить сроки");
+  await page.setViewportSize({ width: 1240, height: 800 });
+  await expect(page.getByLabel("Вопрос")).toBeVisible();
+  await expect(page.getByLabel("Текст заметки")).toHaveValue("Обсудить сроки");
+});
+
+test("клавиатура выбирает связанный чат, очистка снимает выбор и блокирует запуск", async ({ page }) => {
+  await workspace(page);
+  await page.getByLabel("Название встречи").fill("Согласование");
+  await page.getByRole("button", { name: "Связать с чатом", exact: true }).click();
+  const search = page.getByRole("combobox", { name: "Связать с чатом" });
+  const start = page.getByRole("button", { name: "Начать встречу" });
+  await search.fill("Обсу");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await expect(search).toHaveValue("Обсуждение · c");
+  await expect(start).toBeEnabled();
+  await page.getByRole("button", { name: "Очистить выбор чата" }).click();
+  await expect(search).toHaveValue("");
+  await expect(start).toBeDisabled();
+  await search.fill("отсутствует");
+  await expect(page.getByText("Подходящих чатов нет")).toBeVisible();
+  await search.press("Escape");
+  await expect(search).toHaveAttribute("aria-expanded", "false");
+  expect(await page.evaluate(() => window.rooms.length)).toBe(2);
+});
 
 test("группа и связь с одним из одноимённых чатов управляются независимо", async ({ page }) => {
   await workspace(page);
@@ -177,14 +479,14 @@ test("группа и связь с одним из одноимённых ча�
   await page.getByLabel("Название группы").fill("Проект");
   await button("Создать").click();
   await button("Новая встреча в группе Проект").click();
-  await expect(page.getByLabel("Группа", { exact: true })).toHaveValue("group-0");
+  await expect(page.getByRole("combobox", { name: "Группа", exact: true })).toHaveText("Проект");
   await page.getByLabel("Название встречи").fill("Дизайн");
   await page.getByLabel("Текст контекста").fill("Черновик");
-  await button("Чат").click();
+  await button("Связать с чатом").click();
   await page.getByLabel("Связать с чатом").fill("Обсу");
   await expect(page.getByRole("option", { name: /Обсуждение/ })).toHaveCount(2);
   await page.getByRole("option", { name: /Обсуждение · a/ }).click();
-  await page.getByRole("button", { name: /Редизайн/ }).last().click();
+  await choose(page, "Где искать материалы", "Редизайн");
   await button("Начать встречу").click();
   await expect(page.getByRole("heading", { name: "Дизайн" })).toBeVisible();
   await expect(button("Снять связь")).toBeVisible();
@@ -197,7 +499,7 @@ test("группа и связь с одним из одноимённых ча�
   await page.getByLabel("Название группы").fill("Работа");
   await button("Сохранить").click();
   await button("Меню чата Дизайн").click();
-  await page.getByLabel("Переместить в группу").selectOption("");
+  await choose(page, "Переместить в группу", "Без группы");
   await button("Переместить").click();
   await button("Меню группы Работа").click();
   await button("Удалить группу").click();
@@ -264,6 +566,7 @@ test("каждый чат сохраняет свой черновик вопр�
   await linkedRoom(page);
   const question = page.getByLabel("Вопрос");
   const continuation = page.getByLabel("Продолжить предыдущий ответ");
+  expect(await page.locator(".composer").evaluate(el => el.getBoundingClientRect().height)).toBeLessThanOrEqual(60);
   await continuation.uncheck();
   await question.fill("Самостоятельный вопрос");
   await page.getByRole("button", { name: /^Обсуждение · c/ }).click();
@@ -391,11 +694,183 @@ async function paste(page: Page, label: string, internal = false, text = "В п�
       selection.removeAllRanges();
       selection.addRange(range);
       source.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, clipboardData, cancelable: true }));
-      document.querySelector<HTMLDialogElement>("dialog")!.querySelector<HTMLButtonElement>(".primary")!.click();
+      source.closest('[role="dialog"]')!.querySelector<HTMLButtonElement>(".primary")!.click();
     } else clipboardData.setData("text/plain", text);
     field.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData, cancelable: true }));
   }, { internal, text });
 }
+
+async function mockClipboard(page: Page) {
+  await page.evaluate(() => {
+    document.execCommand = command => {
+      if (command !== "copy") return false;
+      const clipboardData = new DataTransfer();
+      const event = new ClipboardEvent("copy", { clipboardData, bubbles: true, cancelable: true });
+      document.activeElement!.dispatchEvent(event);
+      window.copied = {
+        text: clipboardData.getData("text/plain"),
+        origin: clipboardData.getData("application/x-meetyai-origin"),
+      };
+      return event.defaultPrevented;
+    };
+  });
+}
+
+test("Markdown в вопросе и ответе, копирование исходника, открытие свёрнутых источников и отзыв доступа", async ({ page }) => {
+  await workspace(page, "/frontend/tests/agent.html");
+  await mockClipboard(page);
+  const requests: string[] = [];
+  await page.route("https://example.org/**", route => { requests.push(route.request().url()); return route.abort(); });
+  const markdown = [
+    "## Итоги", "", "1. **Подтвердить** дату [1]", "2. Сверить [документ](https://example.org/док)",
+    "", "| Кто | Что |", "| --- | --- |", "| Дизайн | Макеты |",
+    "", "```ts", "const x = '[1]';", "```", "", "> Цитата",
+    "", "![Превью](https://example.org/tracking) [другое](javascript:alert) <img src=https://example.org/img>",
+    "", "[1]: 42", "",
+  ].join("\n");
+  await page.evaluate(text => {
+    const evidence: Evidence = { id: 100, fragmentId: 5, number: 1, meetingKey: null, meetingName: null, kind: "source",
+      title: "Материалы встречи", quote: "Подтверждение даты", timeMs: null, link: "https://example.org/док" };
+    window.rooms[0].messages = [
+      { role: "user", text: "**Вопрос** о `релизе`", id: 1, evidence: [], status: "completed" },
+      { role: "assistant", text, id: 2, origin: -2, hasDependencies: true, evidence: [evidence], status: "completed" },
+    ];
+  }, markdown);
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  const answer = page.locator(".assistant .answer-text");
+  await expect(page.locator(".user strong")).toHaveText("Вопрос");
+  await expect(page.locator(".user code")).toHaveText("релизе");
+  await expect(answer.getByRole("heading")).toHaveText("Итоги");
+  await expect(answer.locator("ol li")).toHaveCount(2);
+  await expect(answer.locator("tbody td")).toHaveText(["Дизайн", "Макеты"]);
+  await expect(answer.locator("pre code")).toHaveText("const x = '[1]';");
+  await expect(answer.locator("blockquote")).toHaveText("Цитата");
+  await expect(answer.locator("img, a, script")).toHaveCount(0);
+  await expect(answer).toContainText("[1]: 42");
+  await expect(answer.getByRole("button", { name: "документ" })).toBeVisible();
+  expect(requests).toEqual([]);
+  const sources = page.getByRole("button", { name: "Источники · 1" });
+  await expect(sources).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByText("Подтверждение даты")).toHaveCount(0);
+  await sources.click();
+  await page.getByRole("button", { name: /Материалы встречи/ }).click();
+  await expect(page.getByRole("dialog").locator("mark")).toHaveText("Подтверждение даты");
+  await page.keyboard.press("Escape");
+  const copy = page.getByRole("button", { name: "Копировать", exact: true });
+  const denied = await page.evaluate(() => window.agent.act({ steps: [{ ref: "Копировать", action: "press" }] }));
+  expect(denied.ok).toBe(false);
+  expect(await page.evaluate(() => window.copied)).toBeUndefined();
+  await copy.click();
+  await expect(page.getByText("Скопировано")).toBeVisible();
+  expect(await page.evaluate(() => window.copied)).toEqual({ text: markdown, origin: JSON.stringify({ key: "a", origin: -2 }) });
+  await page.getByLabel("Вопрос").evaluate(field => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", window.copied!.text);
+    clipboardData.setData("application/x-meetyai-origin", window.copied!.origin);
+    field.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData, cancelable: true }));
+  });
+  await expect(page.locator(".attached blockquote")).toHaveText(markdown);
+  await page.evaluate(() => {
+    window.rooms[0].messages[1] = { role: "assistant", text: "", id: 2, evidence: [], status: "restricted" };
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByLabel("Сообщения")).toContainText("Содержимое скрыто");
+  await expect(page.locator(".copy-answer,.attached,.evidence")).toHaveCount(0);
+});
+
+test("плавный вывод порции Markdown не задерживает копирование полного завершённого ответа", async ({ page }) => {
+  await workspace(page);
+  await mockClipboard(page);
+  await question(page);
+  await expect(page.locator(".copy-answer")).toHaveCount(0);
+  const text = "**Решение**\n\n" + "Пункт плана. ".repeat(100) + "\n\nКонец.";
+  await page.evaluate(text => {
+    const run = window.runs[0];
+    run.channel.onmessage({ type: "delta", text });
+    const messages = document.querySelector(".messages")!;
+    const observer = new MutationObserver(() => {
+      const button = messages.querySelector<HTMLButtonElement>(".copy-answer");
+      if (!button) return;
+      observer.disconnect();
+      messages.setAttribute("data-while-copying", messages.querySelector(".assistant .answer-text")!.textContent ?? "");
+      button.click();
+    });
+    observer.observe(messages, { childList: true, subtree: true });
+    run.finish({ ...window.rooms[0], messages: [
+      { id: 1, role: "user", text: run.input.text, status: "completed", evidence: [] },
+      { id: 2, role: "assistant", text, status: "completed", evidence: [] },
+    ] });
+  }, text);
+  await expect.poll(() => page.evaluate(() => window.copied)).toEqual({ text, origin: "" });
+  expect(await page.locator(".messages").getAttribute("data-while-copying")).not.toContain("Конец.");
+  await expect(page.locator(".assistant .answer-text")).toContainText("Конец.");
+  await page.evaluate(() => { document.execCommand = () => false; });
+  await page.locator(".copy-answer").click();
+  await expect(page.getByRole("alert")).toContainText("Не удалось скопировать ответ");
+});
+
+test("сочетания клавиш сохраняют черновики, работают с русской раскладкой и не мешают диалогам", async ({ page }) => {
+  await workspace(page);
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  const nav = page.getByRole("navigation", { name: "Сохранённые встречи" });
+  const note = page.getByLabel("Текст заметки");
+  const question = page.getByLabel("Вопрос");
+  await note.fill("К демо");
+  await page.keyboard.press("Control+Shift+n");
+  await expect(note).toBeHidden();
+  await expect(page.getByRole("button", { name: "Заметки", exact: true })).toBeFocused();
+  await question.fill("Уточнение");
+  await page.keyboard.press("Control+Shift+l");
+  await expect(nav).toBeHidden();
+  await expect(question).toBeFocused();
+  await question.evaluate(field => {
+    for (const [key, code] of [["Д", "KeyL"], ["Т", "KeyN"]]) {
+      field.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, shiftKey: true, key, code, bubbles: true, cancelable: true }));
+    }
+  });
+  await expect(nav).toBeVisible();
+  await expect(note).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Control+Shift+l");
+  await page.keyboard.press("Control+Shift+n");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator(".app")).toHaveAttribute("data-collapsed", "false");
+  await expect(page.locator(".room-body")).toHaveAttribute("data-notes", "true");
+  await page.setViewportSize({ width: 600, height: 540 });
+  await page.keyboard.press("Control+Shift+l");
+  await expect(nav).toBeVisible();
+  await page.keyboard.press("Control+Shift+l");
+  await expect(nav).toBeHidden();
+  await page.keyboard.press("Control+Shift+n");
+  await expect(note).toBeVisible();
+  await expect(note).toHaveValue("К демо");
+  await page.keyboard.press("Control+Shift+n");
+  await expect(question).toBeVisible();
+  await expect(question).toHaveValue("Уточнение");
+});
+
+test("однострочный ввод растёт до ограничения и отправляет Markdown по Enter", async ({ page }) => {
+  await workspace(page);
+  await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  const field = page.getByLabel("Вопрос");
+  const height = () => page.locator(".composer").evaluate(element => element.getBoundingClientRect().height);
+  await expect(field).toBeVisible();
+  const initial = await height();
+  expect(initial).toBeLessThanOrEqual(60);
+  await field.fill("**Задачи**");
+  await field.press("Shift+Enter");
+  await field.pressSequentially("- Проверить");
+  await expect.poll(height).toBeGreaterThan(initial);
+  await field.fill("Строка\n".repeat(40));
+  expect(await height()).toBeLessThan(210);
+  await field.fill("**Задачи**\n- Проверить");
+  await field.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.runs[0]?.input.text)).toBe("**Задачи**\n- Проверить");
+  await expect(page.locator(".messages .user li")).toHaveText("Проверить");
+  await expect.poll(height).toBe(initial);
+});
 
 test("копирование контекста и зависимых частичных ответов не создаёт самостоятельную заметку", async ({ page }) => {
   await workspace(page);
@@ -409,6 +884,8 @@ test("копирование контекста и зависимых части
     ];
   });
   await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await page.getByRole("button", { name: "Контекст встречи" }).click();
+  await expect(page.getByRole("button", { name: "Копировать" })).toHaveCount(0);
   for (const source of ["Свой закрытый контекст", "Старая повестка", "Ошибка после начала ответа", "Прерванный ответ на вопрос"]) {
     await page.getByText(source, { exact: true }).evaluate(element => {
       const range = document.createRange();
@@ -531,7 +1008,7 @@ test("поток открывает только известные цитаты
     send({ type: "delta", text: "См. [1], [контракт](https://example.org/api), [9] и [лишнюю ссылку](https://example.org/extra)." });
   });
   const messages = page.getByLabel("Сообщения");
-  await expect(messages.getByRole("button")).toHaveCount(2);
+  await expect(messages.locator(".answer-text").getByRole("button")).toHaveText(["[1]", "контракт"]);
   await messages.getByRole("button", { name: "[1]", exact: true }).click();
   await expect(page.getByRole("dialog").locator("mark")).toHaveText("У каждого действия свой адрес");
   await page.keyboard.press("Escape");
@@ -546,7 +1023,7 @@ test("открытый ход работы и фокус сохраняются 
   await workspace(page);
   await question(page);
   await page.evaluate(() => window.runs[0].channel.onmessage({ type: "delta", text: "Готово" }));
-  const summary = page.locator(".work-history summary");
+  const summary = page.getByRole("button", { name: "Ход работы" });
   await summary.click();
   await expect(summary).toBeFocused();
   await page.evaluate(() => {
@@ -559,7 +1036,7 @@ test("открытый ход работы и фокус сохраняются 
     run.finish(structuredClone(room));
   });
   await expect(page.locator('[data-message="52"]')).toBeVisible();
-  await expect(page.locator(".work-history")).toHaveAttribute("open", "");
+  await expect(summary).toHaveAttribute("aria-expanded", "true");
   await expect(summary).toBeFocused();
 });
 
@@ -570,6 +1047,7 @@ test("поток завершён в другом чате, возврат со�
   await page.evaluate(text => window.runs[0].channel.onmessage({ type: "delta", text }), text);
   const feed = page.locator(".conversation");
   await expect(feed).toContainText("Текст ответа");
+  await expect.poll(() => feed.evaluate(element => element.scrollHeight - element.clientHeight)).toBeGreaterThan(730);
   await feed.evaluate(element => { element.scrollTop = 680; });
   await expect(page.getByRole("button", { name: "К последнему сообщению" })).toBeVisible();
   await page.getByRole("button", { name: /^Обсуждение · c/ }).click();
@@ -644,7 +1122,7 @@ test("сбой подключения MCP оставляет закрытый о
   await expect(messages).toContainText("Не удалось получить ответ MCP");
   await expect(messages).not.toContainText("Закрытая выдержка");
   await messages.getByRole("button", { name: "Настройки MCP" }).click();
-  await expect(page.getByRole("button", { name: "MCP-серверы", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("tab", { name: "MCP-серверы", exact: true })).toHaveAttribute("aria-selected", "true");
 });
 
 test("поток нового ответа не сбрасывается при возврате фокуса после старого отзыва", async ({ page }) => {
@@ -727,10 +1205,10 @@ test("крестик в настройках сохраняет право от�
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await page.getByLabel("Текст заметки").fill("Моя заметка");
   await button("Настройки").click();
-  await page.getByLabel("Сводка рассуждений").selectOption("none");
+  await choose(page, "Сводка рассуждений", "Выключена");
   await page.evaluate(() => window.requestClose());
   await button("Остаться").click();
-  await expect(page.getByLabel("Сводка рассуждений")).toHaveValue("none");
+  await expect(page.getByRole("combobox", { name: "Сводка рассуждений" })).toHaveText("Выключена");
   await page.evaluate(() => {
     window.rooms[0].messages[1] = { id: 2, role: "assistant", status: "restricted", text: "", evidence: [] };
   });
@@ -765,18 +1243,18 @@ test("отзыв доступа сбрасывает правку сохранё
   await expect(page.getByRole("button", { name: "Сохранить заметку" })).toBeDisabled();
 });
 
-test("область поиска не заполняет текст, а переключение контекста сбрасывает неактивный выбор", async ({ page }) => {
+test("область поиска не заполняет текст, при смене контекста сохраняется повестка и отправляется только активное поле", async ({ page }) => {
   await workspace(page);
   await page.getByLabel("Название встречи").fill("Текстовая встреча");
-  await page.getByRole("button", { name: /Редизайн/ }).last().click();
+  await choose(page, "Где искать материалы", "Редизайн");
   await expect(page.getByLabel("Текст контекста")).toHaveValue("");
-  await page.getByLabel("Вставить заготовку").selectOption("design");
+  await choose(page, "Вставить заготовку", "Редизайн");
   await expect(page.getByLabel("Текст контекста")).toHaveValue("Цель шаблона\n\nСкрытая повестка");
-  await page.getByRole("button", { name: "Чат", exact: true }).click();
+  await page.getByRole("button", { name: "Связать с чатом", exact: true }).click();
   await page.getByLabel("Связать с чатом").fill("Обсу");
   await page.getByRole("option", { name: /Обсуждение · a/ }).click();
-  await page.getByRole("button", { name: "Текст", exact: true }).click();
-  await expect(page.getByLabel("Текст контекста")).toHaveValue("");
+  await page.getByRole("button", { name: "Вернуться к тексту", exact: true }).click();
+  await expect(page.getByLabel("Текст контекста")).toHaveValue("Цель шаблона\n\nСкрытая повестка");
   await page.getByLabel("Текст контекста").fill("Собственная цель");
   await page.getByRole("button", { name: "Начать встречу" }).click();
   await expect(page.getByRole("heading", { name: "Текстовая встреча" })).toBeVisible();
@@ -789,7 +1267,7 @@ test("повтор заготовки и ручная правка имени т
   const context = "Цель шаблона\n\nСкрытая повестка";
   await page.evaluate(value => { window.rooms[0].goal = value; }, context);
   await page.getByLabel("Название встречи").fill("Внешний фрагмент Б");
-  await page.getByLabel("Вставить заготовку").selectOption("design");
+  await choose(page, "Вставить заготовку", "Редизайн");
   await button("Начать встречу").click();
   await expect(page.getByRole("dialog")).toContainText("Внешний фрагмент Б");
   await button("Самостоятельный текст").click();
@@ -807,12 +1285,12 @@ test("настройки проверяют модель и сохраняют �
   await page.getByLabel("Название встречи").fill("Мой черновик");
   await page.getByRole("button", { name: "Настройки", exact: true }).click();
   await page.getByRole("button", { name: "Проверить подключение" }).click();
-  await page.getByLabel("Модель Codex").selectOption("test-1");
-  await page.getByLabel("Уровень рассуждения").selectOption("high");
-  await page.getByLabel("Сводка рассуждений").selectOption("none");
-  await page.getByRole("button", { name: "Звук", exact: true }).click();
-  await page.getByLabel("Системный звук", { exact: true }).selectOption("out");
-  await page.getByLabel("Длительность выделения").selectOption("30");
+  await choose(page, "Модель Codex", "test-1");
+  await choose(page, "Уровень рассуждения", "high");
+  await choose(page, "Сводка рассуждений", "Выключена");
+  await page.getByRole("tab", { name: "Звук", exact: true }).click();
+  await choose(page, "Системный звук", "Тестовый выход");
+  await choose(page, "Длительность выделения", "30 секунд");
   await page.getByLabel("Сохранять звук").check();
   await page.getByRole("button", { name: "Сохранить", exact: true }).click();
   await expect(page.getByLabel("Название встречи")).toHaveValue("Мой черновик");
@@ -821,10 +1299,13 @@ test("настройки проверяют модель и сохраняют �
     audio: { output: "out", lookback: 30, saveAudio: true, microphoneEnabled: false },
   });
   await page.getByRole("button", { name: /^Обсуждение · a/ }).click();
+  await page.getByRole("dialog", { name: "Оставить черновик встречи?" }).getByRole("button", { name: "Выйти без сохранения" }).click();
+  await page.getByRole("button", { name: "Профиль агента" }).click();
   await expect(page.getByText(/Codex · test-1 · high/)).toBeVisible();
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Расшифровка", exact: true }).click();
-  await expect(page.getByLabel("Системный звук", { exact: true })).toHaveValue("out");
-  await expect(page.getByLabel("Длительность выделения")).toHaveValue("30");
+  await expect(page.getByRole("combobox", { name: "Системный звук" })).toHaveText("Тестовый выход");
+  await expect(page.getByRole("combobox", { name: "Длительность выделения" })).toHaveText("30 с");
 });
 
 test("проверка правки общих настроек запрашивает подтверждение конкретного совпадения", async ({ page }) => {
@@ -833,7 +1314,7 @@ test("проверка правки общих настроек запрашив
   const text = "C:/Тест/Внешний фрагмент";
   await page.evaluate(value => { window.ambiguousText = value; }, text);
   await button("Настройки").click();
-  await button("Звук").click();
+  await page.getByRole("tab", { name: "Звук", exact: true }).click();
   await page.getByLabel("Каталог модели T-one").fill(text);
   await button("Сохранить").click();
   await expect(page.getByRole("dialog")).toContainText(text);
@@ -847,7 +1328,7 @@ test("запуск агента требует проверки файла и я
   await workspace(page);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("Агенты").click();
+  await page.getByRole("tab", { name: "Агенты", exact: true }).click();
   await button("Добавить CLI").click();
   await page.getByLabel("Название агента").fill("Гость");
   await page.getByLabel("Путь к программе .exe").fill("C:/QA/local.exe");
@@ -859,7 +1340,7 @@ test("запуск агента требует проверки файла и я
   await expect(page.getByRole("dialog")).toContainText("--one");
   expect(await page.evaluate(() => window.checkedPrograms)).toEqual([]);
   await button("Доверяю, проверить").click();
-  await page.getByLabel("Отвечает на вопросы").selectOption({ label: "Гость" });
+  await choose(page, "Отвечает на вопросы", "Гость");
   await page.getByLabel("Аргумент 1", { exact: true }).fill("--two");
   await expect(button("Тестовый запрос")).toBeDisabled();
   await button("Сохранить").click();
@@ -873,7 +1354,7 @@ test("проверенный MCP доступен в вопросе, подтв�
   await linkedRoom(page);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("MCP-серверы").click();
+  await page.getByRole("tab", { name: "MCP-серверы", exact: true }).click();
   await button("Локальный сервер").click();
   await page.getByLabel("Название сервера").fill("test_mcp");
   await page.getByLabel("Путь к программе .exe").fill("C:/QA/server.exe");
@@ -882,7 +1363,7 @@ test("проверенный MCP доступен в вопросе, подтв�
   await button("Доверяю, проверить").click();
   await page.getByLabel("read_note").check();
   await button("Сохранить").click();
-  await page.getByLabel("Инструмент MCP").selectOption({ index: 1 });
+  await choose(page, "Инструмент MCP", /read_note/);
   await button("[1]").click();
   await paste(page, "Параметры MCP", true);
   await expect(page.getByRole("alert")).toContainText("нельзя переносить");
@@ -927,7 +1408,7 @@ async function manualTool(page: Page) {
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
   await button("Назад").click();
-  await page.getByLabel("Инструмент MCP").selectOption({ index: 1 });
+  await choose(page, "Инструмент MCP", /read_note/);
 }
 
 for (const manual of [false, true]) {
@@ -1034,7 +1515,8 @@ test("изменения доступных инструментов обнов�
   }, localServer);
   await page.getByRole("button", { name: "Настройки", exact: true }).click();
   await page.getByRole("button", { name: "Назад", exact: true }).click();
-  await expect(page.getByLabel("Инструмент MCP")).toContainText("read_note");
+  await page.getByRole("combobox", { name: "Инструмент MCP" }).click();
+  await expect(page.getByRole("option", { name: /read_note/ })).toBeVisible();
 });
 
 test("обнаруженный Handbook можно сохранить выключенным до проверки, но нельзя включить без неё", async ({ page }) => {
@@ -1042,7 +1524,7 @@ test("обнаруженный Handbook можно сохранить выклю
   await page.evaluate(server => { window.codexServers = [server]; }, handbook);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("MCP-серверы").click();
+  await page.getByRole("tab", { name: "MCP-серверы", exact: true }).click();
   await button("Загрузить из Codex").click();
   await page.getByLabel("Включён").check();
   await button("Сохранить").click();
@@ -1051,7 +1533,7 @@ test("обнаруженный Handbook можно сохранить выклю
   await button("Сохранить").click();
   await expect.poll(() => page.evaluate(() => window.savedSettings.servers)).toEqual([handbook]);
   await button("Настройки").click();
-  await button("MCP-серверы").click();
+  await page.getByRole("tab", { name: "MCP-серверы", exact: true }).click();
   await expect(page.getByText(/project_handbook/)).toBeVisible();
   await expect(page.getByLabel("Включён")).not.toBeChecked();
 });
@@ -1065,7 +1547,7 @@ test("обнаруженная замена регистрации Codex не н
   }, handbook);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("MCP-серверы").click();
+  await page.getByRole("tab", { name: "MCP-серверы", exact: true }).click();
   await button("Загрузить из Codex").click();
   await expect(page.getByRole("alert")).toContainText("Регистрация");
   await button("Проверить").click();
@@ -1082,7 +1564,7 @@ test("повторная проверка локального MCP сохран�
   await page.evaluate(server => { window.savedSettings.servers = [server]; }, localServer);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("MCP-серверы").click();
+  await page.getByRole("tab", { name: "MCP-серверы", exact: true }).click();
   await button("Проверить файл").click();
   await page.getByLabel("read_note").uncheck();
   await page.getByLabel("Включён").uncheck();
@@ -1099,7 +1581,7 @@ test("локальный MCP можно выключить после ошибк
   await page.evaluate(server => { window.savedSettings.servers = [server]; window.failCheck = true; }, localServer);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("MCP-серверы").click();
+  await page.getByRole("tab", { name: "MCP-серверы", exact: true }).click();
   await button("Проверить файл").click();
   await button("Проверить").click();
   await button("Доверяю, проверить").click();
@@ -1114,14 +1596,14 @@ test("изменённый профиль CLI требует отдельног�
   await workspace(page);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Настройки").click();
-  await button("Агенты").click();
+  await page.getByRole("tab", { name: "Агенты", exact: true }).click();
   await button("Добавить CLI").click();
   await page.getByLabel("Название агента").fill("Агент");
   await page.getByLabel("Путь к программе .exe").fill("C:/QA/agent.exe");
   await button("Найти программу").click();
   await button("Тестовый запрос").click();
   await button("Доверяю, проверить").click();
-  await page.getByLabel("Отвечает на вопросы").selectOption({ label: "Агент" });
+  await choose(page, "Отвечает на вопросы", "Агент");
   await button("Сохранить").click();
   await question(page);
   await button("Отменить").click();
@@ -1234,7 +1716,7 @@ test("повторная вставка сбрасывает подтвержд�
   await button("Сохранить заметку").click();
   expect(await page.evaluate(() => window.lastEntry?.confirmedIndependent)).toBe(false);
   await button("Настройки").click();
-  await button("Агенты").click();
+  await page.getByRole("tab", { name: "Агенты", exact: true }).click();
   await button("Добавить CLI").click();
   await paste(page, "Название агента", false, "Внешний фрагмент");
   await button("Самостоятельный текст").click();

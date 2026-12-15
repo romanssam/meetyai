@@ -1,0 +1,23 @@
+.meeting-finder {
+  width: min(560px, 92vw); padding: 0; gap: 0; margin-top: min(17dvh, 150px);
+  border-radius: 14px; color: var(--ink); background: var(--paper);
+  box-shadow: 0 18px 70px #19191921; user-select: text;
+}
+.meeting-finder::backdrop { background: var(--ui-overlay); }
+.meeting-finder [data-slot="command"] { width: 100%; border: 0; border-radius: 0; }
+.meeting-finder .finder-input { padding-inline: 20px 12px; gap: 12px; }
+.meeting-finder .finder-input:focus-within { color: var(--accent); border-color: var(--accent); }
+.meeting-finder [data-slot="command-input"] { min-width: 0; height: 60px; font-size: 16px; outline: none; }
+.meeting-finder [data-slot="command-empty"]:not(:empty) { padding: 38px 20px 24px; text-align: center; }
+.meeting-finder [data-slot="command-list"] { max-height: min(340px, 52dvh); padding: 8px; scrollbar-width: thin; }
+.meeting-finder [data-slot="command-item"] { gap: 12px; padding: 10px 12px; cursor: pointer; }
+.meeting-finder [data-slot="command-item"] > span { flex: 1; min-width: 0; font-weight: 550; overflow-wrap: anywhere; }
+.meeting-finder [data-slot="command-item"] > svg { color: var(--muted); }
+.meeting-finder [data-highlighted] { background: var(--tint); }
+.meeting-finder [data-highlighted] :is(svg, span) { color: var(--accent); }
+.meeting-finder small { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+.meeting-finder footer {
+  display: flex; align-items: center; gap: 6px; padding: 12px 18px; border-top: 1px solid var(--line);
+  background: var(--panel); color: var(--muted); font-size: 12px;
+}
+.meeting-finder footer kbd:last-child { margin-left: 10px; }
